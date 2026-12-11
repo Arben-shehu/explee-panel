@@ -1,0 +1,179 @@
+/**
+ * CSV chunk -> new Explee campaign, stopped right after it exists (Explee would
+ * otherwise start sending on its own). The user, or Claude, starts it later.
+ */
+import { nowIso, tx } from './db.js';
+import { LEAD_FIELDS } from './csv.js';
+
+/** Waits, overridable in tests. */
+export const timing = { pollMs: 3000, pollLimitMs: 15 * 60 * 1000 };
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+/** Reserves the chunk's emails and records the import. Throws when nothing is left to send. */
+/** Leads by email across every CSV (newest file wins). */
+export function leadsByEmail(db) {
+  const map = new Map();
+  for (const r of db.prepare('SELECT id, rows FROM csv_files ORDER BY id').all()) for (const l of JSON.parse(r.rows)) map.set(l.email, { ...l, csv_id: r.id });
+  return map;
+}
+
+const norm = (v) => String(v ?? '').trim().toLowerCase();
+
+/** Does a masked address (d****@gmail.com) fit this email? */
+export function fitsMask(mask, email) {
+  const m = norm(mask).match(/^(.)[^@]*\*[^@]*@(.+)$/);
+  return m !== null && email.startsWith(m[1]) && email.endsWith(`@${m[2]}`);
+}
+
+/**
+ * Every contact with the email of OUR lead it is. A contact that replied carries its real
+ * address; one that did not carries only a mask, so it is matched by company name, then
+ * the mask decides between same-name venues. Unmatched contacts keep email null.
+ */
+export function matchedContacts(db, ours = leadsByEmail(db)) {
+  const byCompany = new Map();
+  for (const l of ours.values()) {
+    for (const n of new Set([norm(l.company_name), norm(l.last_name)])) if (n) byCompany.set(n, [...(byCompany.get(n) ?? []), l]);
+  }
+  return db.prepare('SELECT * FROM contacts').all().map((c) => {
+    if (c.email && !c.email.includes('*')) return { ...c, our_email: norm(c.email) };
+    let cands = byCompany.get(norm(c.company_name)) ?? byCompany.get(norm(String(c.name ?? '').replace(/^titolare\s+/i, ''))) ?? [];
+    if (cands.length > 1 || c.email_masked) cands = cands.filter((l) => !c.email_masked || fitsMask(c.email_masked, l.email));
+    return { ...c, our_email: cands.length === 1 ? cands[0].email : null };
+  });
+}
+
+/**
+ * Reserves the leads and records the import. Leads come from one CSV (csv_id + from/to or emails)
+ * or, with only `emails`, from any CSV. Skips emails already imported, already contacted by any
+ * account, or planned for another account. Throws when nothing is left to send.
+ */
+export function createImport(db, args) {
+  let slice;
+  if (args.csv_id) {
+    const csv = db.prepare('SELECT * FROM csv_files WHERE id=?').get(args.csv_id);
+    if (!csv) throw new Error(`CSV ${args.csv_id} nuk ekziston`);
+    const all = JSON.parse(csv.rows);
+    const wanted = Array.isArray(args.emails) ? new Set(args.emails.map((e) => String(e).toLowerCase())) : null;
+    slice = all.slice(Math.max(0, Number(args.from ?? 0)), Math.min(all.length, Number(args.to ?? all.length))).filter((l) => wanted === null || wanted.has(l.email));
+  } else {
+    if (!Array.isArray(args.emails)) throw new Error('Jep csv_id ose emails');
+    const map = leadsByEmail(db);
+    slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
+  }
+  const project = db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
+  const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
+  // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
+  const contactedSet = new Set(matchedContacts(db).map((c) => c.our_email).filter(Boolean));
+  const contacted = { get: (e) => contactedSet.has(e) };
+  const plannedElsewhere = db.prepare('SELECT 1 FROM planned WHERE email=? AND account_id!=?');
+  const held = db.prepare('SELECT 1 FROM held WHERE email=?');
+  const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
+  if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
+  const options = { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
+  return tx(db, () => {
+    const { lastInsertRowid: id } = db.prepare(`INSERT INTO imports (csv_id,account_id,project_id,name,leads,options,status,created_at)
+      VALUES (?,?,?,?,?,?,'queued',?)`).run(args.csv_id ?? null, args.account_id, args.project_id, String(args.name).slice(0, 80), JSON.stringify(leads), JSON.stringify(options), nowIso());
+    const reserve = db.prepare('INSERT INTO assigned_emails (email, import_id) VALUES (?,?)');
+    const unplan = db.prepare('DELETE FROM planned WHERE email=?');
+    for (const l of leads) { reserve.run(l.email, id); unplan.run(l.email); }
+    return { import_id: Number(id), leads: leads.length, already_assigned_or_contacted: slice.length - leads.length };
+  });
+}
+
+function setImport(db, id, fields) {
+  const keys = Object.keys(fields);
+  db.prepare(`UPDATE imports SET ${keys.map((k) => `${k}=?`).join(',')}, updated_at=? WHERE id=?`)
+    .run(...keys.map((k) => (typeof fields[k] === 'object' && fields[k] !== null ? JSON.stringify(fields[k]) : fields[k])), nowIso(), id);
+}
+
+function payload(imp) {
+  const opts = JSON.parse(imp.options ?? '{}');
+  // Only Explee's fields leave: country, extra and person_id are ours.
+  const leads = JSON.parse(imp.leads).map((l) => ({ ...Object.fromEntries(LEAD_FIELDS.map((f) => [f, l[f] ?? ''])), client_ref: l.client_ref || null }));
+  const body = { project_id: imp.project_id, name: imp.name, leads };
+  for (const k of ['instructions', 'followup_instructions', 'language']) if (opts[k]) body[k] = opts[k];
+  return body;
+}
+
+/** No answer, 5xx, 429, or 409 key-in-use: the same request may still land, so it is retried, never given up. */
+export const isTransient = (e) => e.status === undefined || e.status >= 500 || e.status === 429 || e.status === 409;
+
+async function withRetry(fn, tries = 5) {
+  for (let i = 1; ; i += 1) {
+    try { return await fn(); } catch (e) {
+      if (!isTransient(e) || i >= tries) throw e;
+      await sleep(Math.min(timing.pollMs * 2 ** i, 60_000));
+    }
+  }
+}
+
+async function waitForTask(client, taskId) {
+  const deadline = Date.now() + timing.pollLimitMs;
+  for (;;) {
+    const st = await withRetry(() => client.get(`/autogtm/campaigns/import/${taskId}`));
+    if (st.status !== 'pending' && st.status !== 'running') return st;
+    if (Date.now() > deadline) throw Object.assign(new Error(`Importi ${taskId} ende pa mbaruar pas 15 min, provohet perseri`), { status: 504 });
+    await sleep(timing.pollMs);
+  }
+}
+
+/** Outcome counts, and each imported lead's person_id kept on the lead (GDPR erasure matches on it). */
+async function saveRows(db, imp, client, taskId) {
+  const counts = {};
+  const leads = JSON.parse(imp.leads);
+  for (let offset = 0; ;) {
+    const page = await withRetry(() => client.get(`/autogtm/campaigns/import/${taskId}/rows`, { offset, limit: 5000 }));
+    for (const r of page.rows ?? []) {
+      const k = r.outcome === 'skipped' ? `skipped:${r.reason}` : r.outcome;
+      counts[k] = (counts[k] ?? 0) + 1;
+      if (r.person_id && leads[r.index]) leads[r.index].person_id = r.person_id;
+    }
+    if (!page.has_more) break;
+    offset = page.next_offset ?? offset + 5000;
+  }
+  setImport(db, imp.id, { leads });
+  return counts;
+}
+
+const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import_id=?').run(id);
+
+/**
+ * Submits or resumes one import. Only a definite answer ends it: a 4xx on the submit
+ * or a task that `failed` releases the emails. Anything uncertain keeps them reserved
+ * and leaves a resumable status (`submitted`, `created_not_stopped`), retried on every sync tick.
+ */
+export async function runImport(db, importId, client) {
+  const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
+  let taskId = imp.task_id;
+  let campaignId = imp.campaign_id;
+  try {
+    if (!taskId) {
+      const task = await withRetry(() => client.post('/autogtm/campaigns/import', payload(imp), { 'Idempotency-Key': `explee-panel-${imp.id}-${imp.created_at}` }));
+      taskId = task.task_id;
+      setImport(db, imp.id, { status: 'submitted', task_id: taskId, error: null });
+    }
+    if (!campaignId) {
+      const st = await waitForTask(client, taskId);
+      if (st.status === 'failed' || !st.result?.campaign_id) {
+        release(db, imp.id);
+        return setImport(db, imp.id, { status: st.status === 'failed' ? 'failed' : 'empty', result: st.result ?? null, error: st.error ? JSON.stringify(st.error) : null });
+      }
+      campaignId = st.result.campaign_id;
+      setImport(db, imp.id, { campaign_id: campaignId, status: 'created_not_stopped', result: st.result });
+    }
+    await withRetry(() => client.post(`/autogtm/campaigns/${campaignId}/stop`));
+    const rows = await saveRows(db, imp, client, taskId).catch((e) => ({ error: e.message }));
+    const result = JSON.parse(db.prepare('SELECT result FROM imports WHERE id=?').get(imp.id).result ?? '{}');
+    return setImport(db, imp.id, { status: 'stopped', result: { ...result, rows }, error: null });
+  } catch (error) {
+    if (!taskId && !isTransient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: taskId ? (campaignId ? 'created_not_stopped' : 'submitted') : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+export const RESUMABLE = ['queued', 'submitted', 'created', 'created_not_stopped'];

@@ -1,0 +1,12 @@
+# SQLite (panel.db): llogarite me key-t e enkriptuar, CSV-te, importet.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lead-marketing-data
+  namespace: lead-marketing
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

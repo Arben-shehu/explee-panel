@@ -1,0 +1,27 @@
+# em.square.al -> Traefik -> pod. DNS: A em.square.al -> 157.180.46.100, pa proxy te Cloudflare
+# (si bclaude.square.al), qe cert-manager te marre sertifikaten dhe TRUST_PROXY te shohe IP-ne e vertete.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lead-marketing
+  namespace: lead-marketing
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    traefik.ingress.kubernetes.io/router.entrypoints: "websecure"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - em.square.al
+      secretName: em-square-tls
+  rules:
+    - host: em.square.al
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: lead-marketing
+                port:
+                  number: 80

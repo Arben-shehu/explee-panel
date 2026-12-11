@@ -1,0 +1,82 @@
+# Nje pod i vetem: SQLite ka nje shkrues, dhe sync-u/importet s'duhet te xhirojne dy here.
+# Recreate: deploy-i ka disa sekonda pa pod, por kurre dy procese mbi te njejten DB.
+# Tag-u vendoset nga scripts/deploy-k8s.sh (ndryshon ne cdo deploy, perndryshe s'ka rollout).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lead-marketing
+  namespace: lead-marketing
+  labels:
+    app: lead-marketing
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lead-marketing
+  template:
+    metadata:
+      labels:
+        app: lead-marketing
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: lead-marketing
+          image: localhost:5000/lead-marketing/lead-marketing:__TAG__
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4180
+              name: http
+          envFrom:
+            - secretRef:
+                name: lead-marketing-env
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              memory: "96Mi"
+              cpu: "50m"
+            limits:
+              memory: "384Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 4180
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4180
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: lead-marketing-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lead-marketing
+  namespace: lead-marketing
+spec:
+  selector:
+    app: lead-marketing
+  ports:
+    - port: 80
+      targetPort: 4180
