@@ -92,7 +92,7 @@ export function pickLeads(db, args, provider = 'explee') {
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
   const other = otherProvider(provider);
-  const options = other?.importOptions ? other.importOptions(args)
+  const options = other?.importOptions ? other.importOptions(args, leads)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
   return { slice, leads, options };
 }
