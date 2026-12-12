@@ -265,7 +265,8 @@ Explee: project_id + instructions/followup_instructions/language (Explee shkruan
 ColdRig: ne dergojme offer (1-2000) dhe sequence = [{subject (vetem hapi 1, pa "Re:"; hapat e tjere e trashegojne), body, delay_days 0-60}], deri 10 hapa; project_id nuk duhet.
 Variablat ne subject/body: {{firstName}} (first_name), {{company}} (company_name), {{last_name}}, {{job_title}}, {{company_domain}}, {{country}} dhe cdo kolone tjeter e CSV-se si {{emri_i_kolones}}; nje variabel duhet te kete vlere te cdo lead-i ose ColdRig e refuzon (400).
 ColdRig dergon me stopOnReply ALWAYS ON (kush pergjigjet nuk merr follow-up; biseden e marrim nga mailbox-i yne) dhe shton vete futerin e cregjistrimit.
-preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e renderuara (3 lead-et e pare), NUK cakton email dhe NUK regjistron import. Bej preview para cdo nisjeje te vertete.`,
+preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e renderuara (3 lead-et e pare), NUK cakton email dhe NUK regjistron import. Bej preview para cdo nisjeje te vertete.
+Woodpecker: sequence si ColdRig (offer nuk duhet; delay_days 1-60 per hapat 2+), krijon fushate DRAFT me prospektet tona; stop-on-reply eshte gjithmone aktiv ne Woodpecker; nuk ka preview. Variablat: {{firstName}}, {{company}}, {{job_title}}, {{city}}... mapohen ne {{FIRST_NAME}}, {{COMPANY}}, {{TITLE}}...; kolonat e tjera te CSV-se ne {{SNIPPET1..15}}. Mailbox-et e perdorshme te llogarise lidhen vete (ose mailbox_ids). Shton lidhjen {{UNSUBSCRIBE}} (unsubscribe_text).`,
     input: {
       csv_id: int, ...acc, project_id: { ...int, description: 'Vetem Explee' }, name: str, emails: { type: 'array', items: str }, from: int, to: int,
       instructions: str, followup_instructions: str, language: { ...str, description: 'p.sh. it, en-US, de, fr, es' },
@@ -276,11 +277,15 @@ preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e rend
       signature: { type: 'object', description: 'Vetem ColdRig: nenshkrimi {name, details, website, logoUrl}', properties: { name: str, details: str, website: str, logoUrl: str } },
       list_source: { ...str, description: 'Vetem ColdRig: nga vjen lista (nje fjali)' },
       preview_only: { type: 'boolean', description: 'Vetem ColdRig: dry run, pa caktuar asgje' },
+      daily_enroll: { ...int, description: 'Vetem Woodpecker: prospekte te rinj ne dite per mailbox (1-500, parazgjedhja 50)' },
+      mailbox_ids: { type: 'array', items: int, description: 'Vetem Woodpecker: SMTP mailbox ids (parazgjedhja: te gjitha te perdorshmet)' },
+      unsubscribe_text: { ...str, description: 'Vetem Woodpecker: teksti i lidhjes se cregjistrimit (parazgjedhja Unsubscribe)' },
     },
     required: ['csv_id', 'account_id', 'name'],
     run: (ctx, args) => {
       const provider = assertImportable(ctx.db, args.account_id, 'import_leads');
-      if (provider === 'coldrig') {
+      if (provider !== 'explee') {
+        if (args.preview_only && provider === 'woodpecker') throw Object.assign(new Error('Woodpecker nuk ka preview/dry-run; fushata krijohet DRAFT dhe e shikon te Woodpecker para se ta nisesh me campaign_action start'), { status: 400 });
         if (args.preview_only) return previewImport(ctx.db, args, ctx.client(args.account_id));
         const out = createImport(ctx.db, args);
         ctx.startImport(out.import_id, args.account_id);

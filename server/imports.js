@@ -6,6 +6,7 @@ import { nowIso, tx } from './db.js';
 import { assertImportable, providerOf } from './providers.js';
 import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
 import { LEAD_FIELDS } from './csv.js';
+import * as wp from './woodpecker.js';
 
 /** Waits, overridable in tests. */
 export const timing = { pollMs: 3000, pollLimitMs: 15 * 60 * 1000 };
@@ -63,7 +64,7 @@ export function createImport(db, args) {
   });
 }
 
-const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : provider === 'woodpecker' ? wp.WOODPECKER_PROJECT : args.project_id);
 
 /**
  * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
@@ -82,7 +83,7 @@ export function pickLeads(db, args, provider = 'explee') {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || provider === 'woodpecker' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -92,7 +93,7 @@ export function pickLeads(db, args, provider = 'explee') {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = provider === 'coldrig' ? importOptions(args)
+  const options = provider === 'woodpecker' ? wp.importOptions(args, leads) : provider === 'coldrig' ? importOptions(args)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
   return { slice, leads, options };
 }
@@ -173,6 +174,7 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
   if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
+  if (providerOf(db, imp.account_id) === 'woodpecker') return runWoodpeckerImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -229,5 +231,46 @@ async function runColdrigImport(db, imp, client) {
     return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
   }
 }
+
+/**
+ * Woodpecker: krijon fushaten si DRAFT (nuk nis vete, nuk duhet pauze), pastaj shton prospektet. Nisja = campaign_action start (run).
+ * API nuk ka Idempotency-Key: emri i fushates mban id e importit dhe para cdo krijimi te ri kerkojme nje fushate me te njejtin emer.
+ * task_id mban campaignId te Woodpecker. 4xx para krijimit i liron email-et; pas krijimit email-et mbeten te rezervuara (mund te jene shtuar pjeserisht).
+ */
+async function runWoodpeckerImport(db, imp, client) {
+  let cid = imp.task_id;
+  const opts = JSON.parse(imp.options ?? '{}');
+  const retry = async (fn) => { for (let i = 1; ; i += 1) { try { return await fn(); } catch (e) { if (!isTransient(e) || i >= 5) throw e; await sleep(Math.min(timing.pollMs * 2 ** i, 60_000)); } } };
+  try {
+    if (!cid) {
+      const name = wp.campaignName(imp);
+      const existing = listFound(await retry(() => client.get('/v1/campaign_list')), name);
+      if (existing) cid = String(existing.id);
+      else {
+        const mailboxIds = opts.mailboxIds ?? wp.usableMailboxes(await retry(() => client.get('/v2/mailboxes')));
+        const out = await retry(() => client.post('/v2/campaigns/create-draft', wp.draftBody(name, opts, mailboxIds)));
+        cid = out?.id ? String(out.id) : null;
+        if (!cid) { release(db, imp.id); return setImport(db, imp.id, { status: 'empty', result: out ?? null, error: null }); }
+        setImport(db, imp.id, { result: { mailboxes: mailboxIds.length } });
+      }
+      setImport(db, imp.id, { status: 'created_not_stopped', task_id: cid, campaign_id: wp.campaignKey(cid), error: null });
+    }
+    // Prospektet e shtuara dy here (rifillim) kthehen si DUPLICATE, jo si gabim.
+    const out = await retry(() => client.post('/v1/add_prospects_campaign', wp.addProspectsBody(cid, imp.name, JSON.parse(imp.leads), opts.snippets ?? {})));
+    const rows = out?.prospects ?? [];
+    const refused = rows.filter((r) => r.status === 'ERROR').length;
+    const prev = JSON.parse(db.prepare('SELECT result FROM imports WHERE id=?').get(imp.id).result ?? '{}');
+    return setImport(db, imp.id, { status: 'stopped', result: { ...prev, added: rows.length - refused, refused, errors: rows.filter((r) => r.status === 'ERROR').slice(0, 20) }, error: null });
+  } catch (error) {
+    if (!cid && !isTransient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    if (cid && !isTransient(error)) return setImport(db, imp.id, { status: 'failed', error: `Fushata ${cid} u krijua por prospektet nuk u shtuan: ${error.message}`.slice(0, 2000) });
+    return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+const listFound = (data, name) => (Array.isArray(data) ? data : []).find((c) => c.name === name) ?? null;
 
 export const RESUMABLE = ['queued', 'submitted', 'created', 'created_not_stopped'];
