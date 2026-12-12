@@ -3,7 +3,8 @@
  * otherwise start sending on its own). The user, or Claude, starts it later.
  */
 import { nowIso, tx } from './db.js';
-import { assertExplee } from './providers.js';
+import { assertImportable, providerOf } from './providers.js';
+import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -50,7 +51,25 @@ export function matchedContacts(db, ours = leadsByEmail(db)) {
  * account, or planned for another account. Throws when nothing is left to send.
  */
 export function createImport(db, args) {
-  assertExplee(db, args.account_id, 'Importi');
+  const provider = assertImportable(db, args.account_id, 'Importi');
+  const { slice, leads, options } = pickLeads(db, args, provider);
+  return tx(db, () => {
+    const { lastInsertRowid: id } = db.prepare(`INSERT INTO imports (csv_id,account_id,project_id,name,leads,options,status,created_at)
+      VALUES (?,?,?,?,?,?,'queued',?)`).run(args.csv_id ?? null, args.account_id, projectOf(args, provider), String(args.name).slice(0, 80), JSON.stringify(leads), JSON.stringify(options), nowIso());
+    const reserve = db.prepare('INSERT INTO assigned_emails (email, import_id) VALUES (?,?)');
+    const unplan = db.prepare('DELETE FROM planned WHERE email=?');
+    for (const l of leads) { reserve.run(l.email, id); unplan.run(l.email); }
+    return { import_id: Number(id), leads: leads.length, already_assigned_or_contacted: slice.length - leads.length };
+  });
+}
+
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+
+/**
+ * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
+ * ne dy importe, as Explee + ColdRig. Hedh gabim kur nuk mbetet asnje.
+ */
+export function pickLeads(db, args, provider = 'explee') {
   let slice;
   if (args.csv_id) {
     const csv = db.prepare('SELECT * FROM csv_files WHERE id=?').get(args.csv_id);
@@ -63,7 +82,7 @@ export function createImport(db, args) {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -73,15 +92,20 @@ export function createImport(db, args) {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
-  return tx(db, () => {
-    const { lastInsertRowid: id } = db.prepare(`INSERT INTO imports (csv_id,account_id,project_id,name,leads,options,status,created_at)
-      VALUES (?,?,?,?,?,?,'queued',?)`).run(args.csv_id ?? null, args.account_id, args.project_id, String(args.name).slice(0, 80), JSON.stringify(leads), JSON.stringify(options), nowIso());
-    const reserve = db.prepare('INSERT INTO assigned_emails (email, import_id) VALUES (?,?)');
-    const unplan = db.prepare('DELETE FROM planned WHERE email=?');
-    for (const l of leads) { reserve.run(l.email, id); unplan.run(l.email); }
-    return { import_id: Number(id), leads: leads.length, already_assigned_or_contacted: slice.length - leads.length };
-  });
+  const options = provider === 'coldrig' ? importOptions(args)
+    : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
+  return { slice, leads, options };
+}
+
+/**
+ * ColdRig preview_only: i njejti filtër, `previewOnly: true` te ColdRig, kthen mostrat. NUK cakton email dhe NUK regjistron import.
+ * Pa Idempotency-Key (ColdRig nuk e regjistron preview-n).
+ */
+export async function previewImport(db, args, client) {
+  assertImportable(db, args.account_id, 'Importi');
+  const { slice, leads, options } = pickLeads(db, args, 'coldrig');
+  const preview = await client.post('/campaigns', launchBody(args.name, options, leads, { previewOnly: true }));
+  return { preview: true, leads: leads.length, already_assigned_or_contacted: slice.length - leads.length, coldrig: preview, samples: preview?.samples ?? [] };
 }
 
 function setImport(db, id, fields) {
@@ -148,6 +172,7 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
  */
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
+  if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -175,6 +200,33 @@ export async function runImport(db, importId, client) {
       return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
     }
     return setImport(db, imp.id, { status: taskId ? (campaignId ? 'created_not_stopped' : 'submitted') : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+/**
+ * ColdRig: POST /campaigns krijon DHE aktivizon, ndaj menjehere e pauzojme (si Explee: nis kur e nisim ne me start = resume).
+ * task_id mban campaignId te ColdRig, campaign_id id e panelit. Vetem nje pergjigje e prere (4xx, edhe duplicate_campaign) i liron email-et;
+ * cdo gje e pasigurt i mban te rezervuara dhe provohet perseri me te njejtin Idempotency-Key.
+ */
+async function runColdrigImport(db, imp, client) {
+  let cid = imp.task_id;
+  const transient = (e) => isTransient(e) && !isRefusal(e);
+  const retry = async (fn) => { for (let i = 1; ; i += 1) { try { return await fn(); } catch (e) { if (!transient(e) || i >= 5) throw e; await sleep(Math.min(timing.pollMs * 2 ** i, 60_000)); } } };
+  try {
+    if (!cid) {
+      const out = await retry(() => client.post('/campaigns', launchBody(imp.name, JSON.parse(imp.options ?? '{}'), JSON.parse(imp.leads)), { 'Idempotency-Key': importKey(imp) }));
+      cid = out?.campaignId ? String(out.campaignId) : null;
+      if (!cid) { release(db, imp.id); return setImport(db, imp.id, { status: 'empty', result: out ?? null, error: null }); }
+      setImport(db, imp.id, { status: 'created_not_stopped', task_id: cid, campaign_id: campaignKey(cid), result: out, error: null });
+    }
+    await retry(() => client.post(`/campaigns/${encodeURIComponent(cid)}/pause`));
+    return setImport(db, imp.id, { status: 'stopped', error: null });
+  } catch (error) {
+    if (!cid && !transient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
   }
 }
 

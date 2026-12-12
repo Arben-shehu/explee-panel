@@ -1,13 +1,14 @@
-/** Cili ofrues ka cdo llogari. Explee mbetet rruga e vjeter; Krabat dhe distribute.you jane te hollat. */
+/** Cili ofrues ka cdo llogari. Explee mbetet rruga e vjeter; Krabat, distribute.you dhe ColdRig jane te hollat. */
 import { createClient as expleeClient } from './explee.js';
 import { syncAccount as expleeSync } from './sync.js';
 import * as krabat from './krabat.js';
 import * as distribute from './distribute.js';
+import * as coldrig from './coldrig.js';
 
-export const PROVIDERS = ['explee', 'krabat', 'distribute'];
-const OTHER = { krabat, distribute };
+export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig'];
+const OTHER = { krabat, distribute, coldrig };
 
-export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you' };
+export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig' };
 
 export function otherProvider(name) {
   return Object.hasOwn(OTHER, name) ? OTHER[name] : null;
@@ -37,4 +38,11 @@ export function providerOf(db, accountId) {
 export function assertExplee(db, accountId, what) {
   const p = providerOf(db, accountId);
   if (p !== 'explee') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+}
+
+/** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre) dhe ColdRig (fushate nga offer + sequence jone). Kthen ofruesin. */
+export function assertImportable(db, accountId, what) {
+  const p = providerOf(db, accountId);
+  if (p !== 'explee' && p !== 'coldrig') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+  return p;
 }

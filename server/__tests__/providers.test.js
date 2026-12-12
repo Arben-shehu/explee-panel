@@ -9,10 +9,12 @@ import { openDb } from '../db.js';
 import { createCrypto } from '../crypto.js';
 import { createContext } from '../index.js';
 import { callTool } from '../tools.js';
+import { createImport } from '../imports.js';
 
 const KRABAT_KEY = 'kr_test_key_0000000000aaaa';
 const DIST_KEY = 'distrib.usr_testkey000000bbbb';
 const EXPLEE_KEY = 'sk_test_0000000000001234';
+const COLD_KEY = 'cr_test_key_00000000cccc';
 
 const KRABAT = {
   'GET /contract': { plan: { name: 'Growth' }, company_name: 'Square Software', price_per_email_usd: 0.02 },
@@ -46,6 +48,30 @@ const DIST = {
   'POST /v1/replies': { success: true, status: 'sent', reply: {} },
 };
 
+const COLD = {
+  'GET /account': { company: 'Square Software', plan: 'live', sendingStopsAt: null },
+  'GET /infrastructure-status': { mailboxHealth: [{ address: 'x@lookalike.com', vendorHealth: 'ok' }], nextSteps: [] },
+  'GET /campaigns': [{ campaignId: 'cr-1', name: 'Hotele IT', status: 'running', counts: { sent: 3, reply: 2 } }, { campaignId: 'cr-2', name: 'Pauzuar', status: 'paused', counts: { sent: 0, reply: 0 } }],
+  'GET /campaigns/cr-1/results': { campaignId: 'cr-1', sent: 3, reply: 2, contacts: 3, contacted: 3, replied: 2, replyRate: 0.6667, positiveReplies: 1, perStep: [] },
+  'GET /campaigns/cr-2/results': { campaignId: 'cr-2', sent: 0, reply: 0, contacts: 0, contacted: 0, replied: 0, replyRate: 0, positiveReplies: 0, perStep: [] },
+  'GET /inbox': { threads: [{ id: 't-ana', leadEmail: 'Ana@Lido.it', subject: 'Re: Ciao', snippet: 'Si, mi interessa molto', campaignId: 'cr-1' }, { id: 't-bob', leadEmail: 'bob@lido.it', subject: 'Re: Ciao', snippet: 'No grazie' }], nextCursor: null },
+  'GET /leads': { nextCursor: null, leads: [
+    { leadId: 'l1', email: 'ana@lido.it', firstName: 'Ana', company: 'Lido Ana', campaignId: 'cr-1', interestStatus: 'interested', notes: '', suppressed: false, lastEventTs: 1765440000,
+      events: [{ type: 'sent', step: 1, ts: 1765353600 }, { type: 'reply', step: null, ts: 1765440000 }] },
+    { leadId: 'l2', email: 'bob@lido.it', firstName: 'Bob', company: 'Lido Bob', campaignId: 'cr-1', interestStatus: 'not_interested', notes: '', suppressed: false, lastEventTs: 1765440000,
+      events: [{ type: 'sent', step: 1, ts: 1765353600 }, { type: 'reply', step: null, ts: 1765440000 }, { type: 'sent', step: 2, ts: 1765450000 }] },
+    { leadId: 'l3', email: 'cy@lido.it', firstName: 'Cy', company: 'Lido Cy', campaignId: 'cr-1', interestStatus: 'none', notes: '', suppressed: false, lastEventTs: 1765353600,
+      events: [{ type: 'sent', step: 1, ts: 1765353600 }] }] },
+  'GET /threads/t-ana': { messages: [{ direction: 'outbound', text: 'Ciao' }, { direction: 'inbound', text: 'Si, mi interessa molto' }] },
+  'POST /campaigns/cr-1/resume': { resumed: true },
+  'POST /campaigns/cr-1/pause': { paused: true },
+  'POST /threads/t-ana/reply': { messageId: 'm1', deduplicated: false, copied: false },
+  'POST /campaigns': (b) => (b.previewOnly
+    ? { preview: true, contacts: b.leads.length, suppressed: 0, duplicatesRemoved: 0, alreadyEmailed: 0, samples: [{ email: b.leads[0].email, steps: [{ step: 1, subject: 'Ciao', body: 'Ciao' }] }] }
+    : { campaignId: 'cr-new', contacts: b.leads.length, suppressed: 0, duplicatesRemoved: 0, alreadyEmailed: 0, nextSteps: [] }),
+  'POST /campaigns/cr-new/pause': { paused: true },
+};
+
 function setup() {
   const calls = [];
   const fetchImpl = async (url, init) => {
@@ -55,13 +81,16 @@ function setup() {
     let key;
     if (u.host === 'app.krabat.ai') { table = KRABAT; key = `${init.method} ${u.pathname.replace('/api/v1', '')}`; if (auth !== `Bearer ${KRABAT_KEY}`) return new Response('{}', { status: 401 }); }
     else if (u.host === 'api.distribute.you') { table = DIST; key = `${init.method} ${u.pathname}`; if (auth !== `Bearer ${DIST_KEY}`) return new Response('{}', { status: 401 }); }
+    else if (u.host === 'api.coldrig.dev') { table = COLD; key = `${init.method} ${u.pathname}`; if (auth !== `Bearer ${COLD_KEY}`) return new Response('{}', { status: 401 }); }
     else if (u.host === 'api.explee.com') {
       table = { 'GET /me': { organization: { name: 'Org E' } }, 'GET /autogtm/projects': { projects: [] }, 'GET /autogtm/campaigns': { campaigns: [] },
         'GET /autogtm/hot-leads': { leads: [], has_more: false }, 'GET /autogtm/erased-leads': { data: [], has_more: false }, 'GET /autogtm/billing': { balance_usd: 1 } };
       key = `${init.method} ${u.pathname.replace('/public/api/v1', '')}`;
     } else throw new Error(`rrjet i pa pritur: ${url}`);
-    calls.push({ host: u.host, key, query: Object.fromEntries(u.searchParams), body: init.body ? JSON.parse(init.body) : undefined });
-    return table[key] ? new Response(JSON.stringify(table[key])) : new Response('{"error":"nope"}', { status: 404 });
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ host: u.host, key, query: Object.fromEntries(u.searchParams), body, idem: init.headers['Idempotency-Key'] });
+    const v = typeof table[key] === 'function' ? table[key](body) : table[key];
+    return v ? new Response(JSON.stringify(v)) : new Response('{"error":"nope"}', { status: 404 });
   };
   const db = openDb(path.join(mkdtempSync(path.join(tmpdir(), 'ep-')), 'data'));
   const ctx = createContext({ db, crypto: createCrypto('z'.repeat(32)), fetchImpl });
@@ -196,4 +225,128 @@ test('migration: an old Explee account without the column becomes explee', async
   assert.equal(db.prepare('SELECT provider FROM accounts').get().provider, 'explee');
   const ctx = createContext({ db, crypto: createCrypto('z'.repeat(32)), fetchImpl: async () => { throw new Error('no network'); } });
   assert.equal((await callTool(ctx, 'list_accounts', {}))[0].provider, 'explee');
+});
+
+// ---- ColdRig ----
+
+async function cold() {
+  const s = setup();
+  const c = await callTool(s.ctx, 'add_account', { name: 'C', api_key: COLD_KEY, provider: 'coldrig' });
+  const e = await callTool(s.ctx, 'add_account', { name: 'E', api_key: EXPLEE_KEY });
+  return { ...s, c, e };
+}
+
+const waitStatus = async (ctx, id, want) => {
+  for (let i = 0; i < 400; i += 1) {
+    const r = (await callTool(ctx, 'list_imports', {})).find((x) => x.id === id);
+    if (want.includes(r.status)) return r;
+    await new Promise((res) => { setTimeout(res, 5); });
+  }
+  throw new Error(`import ${id} nuk mberriti ${want}`);
+};
+
+test('add_account coldrig: verified on /account, key never returned', async () => {
+  const { ctx, calls, c } = await cold();
+  assert.equal(c.provider, 'coldrig');
+  assert.equal(c.org, 'Square Software');
+  assert.equal(c.plan, 'live');
+  assert.ok(calls.some((x) => x.host === 'api.coldrig.dev' && x.key === 'GET /account'));
+  assert.ok(!JSON.stringify([c, await callTool(ctx, 'list_accounts', {})]).includes(COLD_KEY));
+  await assert.rejects(callTool(ctx, 'add_account', { name: 'X', api_key: 'wrong', provider: 'coldrig' }), /ColdRig 401/);
+});
+
+test('coldrig sync lands in campaigns, conversations and hot leads with the real email and reply text', async () => {
+  const { ctx, c } = await cold();
+  assert.deepEqual(c.sync.errors, []);
+  const camps = await callTool(ctx, 'list_campaigns', { account_id: c.id });
+  const run = camps.find((x) => x.name === 'Hotele IT');
+  assert.equal([run.emails_sent, run.replies, run.hot_leads, run.sending_now, run.allowed_actions.join()].join('|'), '3|2|1|true|stop');
+  assert.equal(camps.find((x) => x.name === 'Pauzuar').allowed_actions[0], 'start');
+  assert.ok(Number.isInteger(run.id) && Number.isInteger(run.project_id));
+  const conv = await callTool(ctx, 'list_conversations', { account_id: c.id });
+  assert.equal(conv.length, 3);
+  const ana = conv.find((x) => x.email === 'ana@lido.it');
+  assert.equal([ana.sent_count, ana.reply_count, ana.needs_reply, ana.latest_subject, ana.latest_intent].join('|'), '1|1|1|Re: Ciao|interested');
+  assert.equal(conv.find((x) => x.email === 'bob@lido.it').needs_reply, 0); // ne kemi derguar pas pergjigjes se tij
+  const hot = await callTool(ctx, 'list_hot_leads', { account_id: c.id });
+  assert.deepEqual(hot.map((h) => h.email), ['ana@lido.it']);
+  assert.equal(hot[0].why_hot, 'Si, mi interessa molto');
+  assert.equal((await callTool(ctx, 'list_projects', { account_id: c.id }))[0].domain, 'coldrig.dev');
+  assert.deepEqual((await callTool(ctx, 'sync', { account_id: c.id })).errors, []);
+  assert.equal((await callTool(ctx, 'list_conversations', { account_id: c.id })).length, 3);
+});
+
+test('coldrig campaign_action maps start/stop to resume/pause, refuses archive; reply goes to the thread', async () => {
+  const { ctx, calls, c } = await cold();
+  const cid = (await callTool(ctx, 'list_campaigns', { account_id: c.id })).find((x) => x.name === 'Hotele IT').id;
+  await callTool(ctx, 'campaign_action', { account_id: c.id, campaign_id: cid, action: 'start' });
+  assert.ok(calls.some((x) => x.key === 'POST /campaigns/cr-1/resume'));
+  await callTool(ctx, 'campaign_action', { account_id: c.id, campaign_id: cid, action: 'stop' });
+  assert.ok(calls.some((x) => x.key === 'POST /campaigns/cr-1/pause'));
+  await assert.rejects(callTool(ctx, 'campaign_action', { account_id: c.id, campaign_id: cid, action: 'archive' }), /vetem start = resume/);
+  const thread = await callTool(ctx, 'get_thread', { account_id: c.id, campaign_id: cid, person_id: 'ANA@lido.it' });
+  assert.equal(thread.thread_id, 't-ana');
+  assert.equal(thread.messages.length, 2);
+  await callTool(ctx, 'reply', { account_id: c.id, campaign_id: cid, person_id: 'ana@lido.it', body_text: 'Grazie' });
+  assert.deepEqual(calls.findLast((x) => x.key === 'POST /threads/t-ana/reply').body, { body: 'Grazie' });
+  await assert.rejects(callTool(ctx, 'reply', { account_id: c.id, campaign_id: cid, person_id: 'zed@lido.it', body_text: 'x' }), /nuk ka fije/);
+});
+
+const SEQ = [{ subject: 'Ciao {{firstName}}', body: 'Buongiorno {{company}}, {{job_title}}', delay_days: 0 }, { body: 'Follow-up', delay_days: 3 }];
+const CSV = 'email,first_name,last_name,job_title,company_name,city\na@x.it,,,,Lido A,Roma\nb@x.it,,,,Lido B,Bari\nc@x.it,,,,Lido C,Pisa';
+
+test('coldrig import preview_only sends previewOnly and assigns nothing', async () => {
+  const { ctx, db, calls, c } = await cold();
+  const csv = await callTool(ctx, 'upload_csv', { name: 'l', content: CSV, defaults: { first_name: 'Titolare', job_title: 'Titolare' } });
+  const out = await callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: c.id, name: 'Test', offer: 'Software per lidi', sequence: SEQ, timezone: 'Europe/Rome', send_window: { start_hour: 9, end_hour: 17, days: [1, 2, 3] }, preview_only: true });
+  const post = calls.findLast((x) => x.key === 'POST /campaigns');
+  assert.equal(post.body.previewOnly, true);
+  assert.equal(post.idem, undefined);
+  assert.equal(post.body.stopOnReply, true);
+  assert.deepEqual(post.body.sendWindow, { startHour: 9, endHour: 17, days: [1, 2, 3] });
+  assert.equal(post.body.timezone, 'Europe/Rome');
+  assert.deepEqual(post.body.sequence.map((x) => [x.step, x.subject, x.delayDays]), [[1, 'Ciao {{firstName}}', 0], [2, undefined, 3]]);
+  assert.deepEqual(post.body.leads[0], { email: 'a@x.it', firstName: 'Titolare', company: 'Lido A', vars: { last_name: 'Lido A', job_title: 'Titolare', company_domain: 'x.it', city: 'Roma' } });
+  assert.equal(out.preview, true);
+  assert.equal(out.leads, 3);
+  assert.equal(out.samples[0].email, 'a@x.it');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM assigned_emails').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM imports').get().n, 0);
+});
+
+test('coldrig real import assigns emails, launches with stopOnReply and a stable key, then pauses', async () => {
+  const { ctx, db, calls, c, e } = await cold();
+  const csv = await callTool(ctx, 'upload_csv', { name: 'l', content: CSV, defaults: { first_name: 'Titolare', job_title: 'Titolare' } });
+  // a@x.it is already reserved by an Explee import: ColdRig must skip it
+  db.prepare("INSERT INTO projects (account_id,id,domain,raw) VALUES (?,1,'x','{}')").run(e.id);
+  createImport(db, { csv_id: csv.id, account_id: e.id, project_id: 1, name: 'E', emails: ['a@x.it'] });
+  const out = await callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: c.id, name: 'Reale', offer: 'Software per lidi', sequence: SEQ });
+  assert.equal(out.leads, 2);
+  assert.equal(out.already_assigned_or_contacted, 1);
+  const done = await waitStatus(ctx, out.import_id, ['stopped', 'failed']);
+  assert.equal(done.status, 'stopped');
+  assert.equal(done.task_id, 'cr-new');
+  const post = calls.findLast((x) => x.key === 'POST /campaigns' && x.body.previewOnly === undefined);
+  assert.deepEqual(post.body.leads.map((l) => l.email), ['b@x.it', 'c@x.it']);
+  assert.equal(post.body.stopOnReply, true);
+  assert.equal(post.idem, `lead-marketing-import-${out.import_id}-${db.prepare('SELECT created_at FROM imports WHERE id=?').get(out.import_id).created_at}`);
+  assert.ok(calls.some((x) => x.key === 'POST /campaigns/cr-new/pause'));
+  assert.deepEqual(db.prepare('SELECT email FROM assigned_emails WHERE import_id=? ORDER BY email').all(out.import_id).map((r) => r.email), ['b@x.it', 'c@x.it']);
+  // and the other way round: Explee can no longer take what ColdRig holds
+  assert.throws(() => createImport(db, { csv_id: csv.id, account_id: e.id, project_id: 1, name: 'E2', emails: ['b@x.it'] }), /caktuar/);
+  // a second ColdRig import of the same leads finds nothing left
+  await assert.rejects(callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: c.id, name: 'Dyfish', offer: 'x', sequence: SEQ }), /caktuar/);
+});
+
+test('coldrig import validates offer and sequence, refuses other vendors, releases emails on a definite refusal', async () => {
+  const { ctx, db, c } = await cold();
+  const k = await callTool(ctx, 'add_account', { name: 'K', api_key: KRABAT_KEY, provider: 'krabat' });
+  const csv = await callTool(ctx, 'upload_csv', { name: 'l', content: CSV, defaults: { first_name: 'T', job_title: 'T' } });
+  const base = { csv_id: csv.id, account_id: c.id, name: 'V' };
+  await assert.rejects(callTool(ctx, 'import_leads', { ...base, sequence: SEQ }), /offer kerkohet/);
+  await assert.rejects(callTool(ctx, 'import_leads', { ...base, offer: 'o' }), /sequence kerkohet/);
+  await assert.rejects(callTool(ctx, 'import_leads', { ...base, offer: 'o', sequence: [{ subject: 'Re: x', body: 'b', delay_days: 0 }] }), /nuk fillon me "Re:"/);
+  await assert.rejects(callTool(ctx, 'import_leads', { ...base, offer: 'o', sequence: [{ subject: 's', body: 'b', delay_days: 0 }, { body: 'b' }] }), /delay_days/);
+  await assert.rejects(callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: k.id, project_id: 1, name: 'n' }), /Explee ose ColdRig/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM assigned_emails').get().n, 0);
 });
