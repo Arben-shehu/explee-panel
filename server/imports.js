@@ -5,6 +5,7 @@
 import { nowIso, tx } from './db.js';
 import { assertImportable, providerOf } from './providers.js';
 import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
+import * as sh from './saleshandy.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -63,7 +64,7 @@ export function createImport(db, args) {
   });
 }
 
-const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : provider === 'saleshandy' ? sh.SALESHANDY_PROJECT : args.project_id);
 
 /**
  * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
@@ -82,7 +83,7 @@ export function pickLeads(db, args, provider = 'explee') {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || provider === 'saleshandy' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -92,7 +93,7 @@ export function pickLeads(db, args, provider = 'explee') {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = provider === 'coldrig' ? importOptions(args)
+  const options = provider === 'coldrig' ? importOptions(args) : provider === 'saleshandy' ? sh.importOptions(args)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
   return { slice, leads, options };
 }
@@ -102,7 +103,7 @@ export function pickLeads(db, args, provider = 'explee') {
  * Pa Idempotency-Key (ColdRig nuk e regjistron preview-n).
  */
 export async function previewImport(db, args, client) {
-  assertImportable(db, args.account_id, 'Importi');
+  if (assertImportable(db, args.account_id, 'Importi') === 'saleshandy') throw Object.assign(new Error('Saleshandy nuk ka preview/dry-run; sequence-i krijohet i pauzuar dhe e shikon ne Saleshandy para start'), { status: 400 });
   const { slice, leads, options } = pickLeads(db, args, 'coldrig');
   const preview = await client.post('/campaigns', launchBody(args.name, options, leads, { previewOnly: true }));
   return { preview: true, leads: leads.length, already_assigned_or_contacted: slice.length - leads.length, coldrig: preview, samples: preview?.samples ?? [] };
@@ -172,7 +173,9 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
  */
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
-  if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
+  const vendor = providerOf(db, imp.account_id);
+  if (vendor === 'coldrig') return runColdrigImport(db, imp, client);
+  if (vendor === 'saleshandy') return runSaleshandyImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -227,6 +230,58 @@ async function runColdrigImport(db, imp, client) {
       return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
     }
     return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+/**
+ * Saleshandy: krijon sequence-n (aktiv por bosh), e pauzon MENJEHERE, vendos stop-on-reply (kodi 3 = "1"), shton hapat, krijon fushat e munguara,
+ * importon lead-et ne hapin 1 dhe pret importin asinkron. Cdo faze ruhet te `result` (sequence te task_id), ndaj nje riprovim vazhdon aty ku mbeti
+ * dhe nuk krijon hap/sequence te dyte. Gabim i prere (4xx) para importit te prospekteve i liron email-et; pas tij mbeten te rezervuara.
+ */
+async function runSaleshandyImport(db, imp, client) {
+  const opts = JSON.parse(imp.options ?? '{}');
+  const leads = JSON.parse(imp.leads);
+  const st = { steps: [], ...JSON.parse(imp.result ?? 'null') };
+  let sid = imp.task_id;
+  const save = (fields = {}) => setImport(db, imp.id, { status: 'created_not_stopped', result: st, error: null, ...fields });
+  const retry = async (fn) => { for (let i = 1; ; i += 1) { try { return await fn(); } catch (e) { if (!isTransient(e) || i >= 5) throw e; await sleep(Math.min(timing.pollMs * 2 ** i, 60_000)); } } };
+  try {
+    if (!sid) {
+      sid = await retry(() => sh.createSequence(client, imp.name, opts));
+      if (!sid) { release(db, imp.id); return setImport(db, imp.id, { status: 'empty', error: null }); }
+      sid = String(sid);
+      save({ task_id: sid, campaign_id: sh.campaignKey(sid) });
+    }
+    if (!st.paused) { await retry(() => sh.setStatus(client, sid, 'pause')); st.paused = true; save(); }
+    if (!st.settings) { await retry(() => sh.applySettings(client, sid)); st.settings = true; save(); }
+    while (st.steps.length < opts.sequence.length) {
+      const stepId = await retry(() => sh.addStep(client, sid, opts.sequence[st.steps.length]));
+      if (!stepId) throw Object.assign(new Error('Saleshandy nuk ktheu id per hapin e krijuar'), { status: 502 });
+      st.steps.push(String(stepId)); save();
+    }
+    if (!st.request_id) {
+      const rows = leads.map(sh.prospectRow);
+      await retry(() => sh.ensureFields(client, rows));
+      st.request_id = String(await retry(() => sh.importProspects(client, st.steps[0], leads, opts)));
+      save();
+    }
+    if (!st.imported) {
+      const deadline = Date.now() + timing.pollLimitMs;
+      for (;;) {
+        const r = await retry(() => sh.importStatus(client, st.request_id));
+        if (r.done) { st.imported = true; st.report_url = r.report ?? null; break; }
+        if (Date.now() > deadline) throw Object.assign(new Error(`Importi ${st.request_id} ende pa mbaruar pas 15 min, provohet perseri`), { status: 504 });
+        await sleep(timing.pollMs);
+      }
+    }
+    await retry(() => sh.setStatus(client, sid, 'pause')); // sigurim: sequence-i mbetet i pauzuar derisa ta nisim me start
+    return setImport(db, imp.id, { status: 'stopped', result: st, error: null });
+  } catch (error) {
+    if (!isTransient(error) && !st.request_id) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', result: st, error: `${error.message}${sid ? ` (sequence ${sid} mbetet bosh e pauzuar te Saleshandy)` : ''}`.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: sid ? 'created_not_stopped' : 'queued', result: st, error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
   }
 }
 

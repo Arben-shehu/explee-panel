@@ -4,11 +4,12 @@ import { syncAccount as expleeSync } from './sync.js';
 import * as krabat from './krabat.js';
 import * as distribute from './distribute.js';
 import * as coldrig from './coldrig.js';
+import * as saleshandy from './saleshandy.js';
 
-export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig'];
-const OTHER = { krabat, distribute, coldrig };
+export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig', 'saleshandy'];
+const OTHER = { krabat, distribute, coldrig, saleshandy };
 
-export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig' };
+export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig', saleshandy: 'Saleshandy' };
 
 export function otherProvider(name) {
   return Object.hasOwn(OTHER, name) ? OTHER[name] : null;
@@ -43,6 +44,6 @@ export function assertExplee(db, accountId, what) {
 /** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre) dhe ColdRig (fushate nga offer + sequence jone). Kthen ofruesin. */
 export function assertImportable(db, accountId, what) {
   const p = providerOf(db, accountId);
-  if (p !== 'explee' && p !== 'coldrig') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+  if (p !== 'explee' && p !== 'coldrig' && p !== 'saleshandy') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig ose Saleshandy; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
   return p;
 }
