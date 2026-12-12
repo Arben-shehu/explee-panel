@@ -324,7 +324,8 @@ export async function addContacts(client, sid, leads, customTokens) {
   const total = { added: 0, updated: 0, skipped: 0, failed: 0, enrolled: 0, notEnrolled: 0, errors: [] };
   for (let i = 0; i < leads.length; i += 500) {
     const items = leads.slice(i, i + 500).map((l) => contactItem(l, customTokens));
-    const out = await client.post('/v3/contacts/import', { items, options: { sequenceId: Number(sid), overwriteExisting: false, skipExisting: false, restoreDeleted: true } });
+    // Kurre nuk rikontaktojme kontakte te fshire (cregjistrim, kerkese fshirjeje) as kontakte ekzistues te Reply.io (mund te jene opt-out atje): preken vetem te rinjte.
+    const out = await client.post('/v3/contacts/import', { items, options: { sequenceId: Number(sid), overwriteExisting: false, skipExisting: true, restoreDeleted: false } });
     for (const k of ['added', 'updated', 'skipped', 'failed']) total[k] += num(out?.[k]) ?? 0;
     total.enrolled += num(out?.enrollment?.enrolled) ?? 0;
     total.notEnrolled += num(out?.enrollment?.notEnrolled) ?? 0;
@@ -352,7 +353,7 @@ export const IMPORT_INPUT = {
 /**
  * Reply.io: krijon sekuencen me tekstin tone (POST /v3/sequences, stop-on-reply eksplicit te sequenceBody, e PA nisur: statusi "new"), pastaj shton kontaktet
  * (POST /v3/contacts/import me options.sequenceId). Nuk nis asgje: e nis nje njeri me campaign_action start. task_id mban id e sekuences.
- * Rifillimi eshte i sigurt: sekuenca krijohet me Idempotency-Key, kontaktet qe ekzistojne nuk mbishkruhen dhe nuk futen dy here.
+ * Rifillimi eshte i sigurt: sekuenca krijohet me Idempotency-Key, kontaktet qe ekzistojne nuk mbishkruhen, nuk rifuten dhe nuk rikthehen nese jane fshire (skipped raportohet te result).
  */
 export async function runImport(db, imp, client, h) {
   const opts = JSON.parse(imp.options ?? '{}');

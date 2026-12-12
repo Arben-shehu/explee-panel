@@ -173,6 +173,21 @@ test('replyio import sends our copy with stop-on-reply on, people enrolled, sequ
   await assert.rejects(callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: r.id, name: 'Dyfish', sequence: SEQ }), /caktuar/);
 });
 
+test('replyio import never restores deleted contacts or re-enrolls existing ones, and reports skipped', async () => {
+  const { ctx, db, calls, r } = await reply();
+  const csv = await upload(ctx);
+  const orig = MOCK['POST /v3/contacts/import'];
+  MOCK['POST /v3/contacts/import'] = (b) => ({ items: b.items.map((x, i) => ({ id: 100 + i, status: i === 0 ? 'skipped' : 'created' })), added: b.items.length - 1, updated: 0, skipped: 1, failed: 0, enrollment: { enrolled: b.items.length - 1, notEnrolled: 0 } });
+  try {
+    const out = await callTool(ctx, 'import_leads', { csv_id: csv.id, account_id: r.id, name: 'Reale', sequence: SEQ });
+    const done = await waitStatus(ctx, out.import_id, ['stopped', 'failed']);
+    assert.equal(done.status, 'stopped');
+    assert.deepEqual(calls.findLast((x) => x.key === 'POST /v3/contacts/import').body.options, { sequenceId: 55, overwriteExisting: false, skipExisting: true, restoreDeleted: false });
+    assert.equal(done.result.skipped, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM assigned_emails WHERE import_id=?').get(out.import_id).n, 3);
+  } finally { MOCK['POST /v3/contacts/import'] = orig; }
+});
+
 test('replyio import into an existing sequence only adds people and forces stop-on-reply; active sequences are refused', async () => {
   const { ctx, db, calls, r } = await reply();
   const csv = await upload(ctx);
