@@ -5,6 +5,7 @@
 import { nowIso, tx } from './db.js';
 import { assertImportable, providerOf } from './providers.js';
 import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
+import * as replyio from './replyio.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -63,7 +64,7 @@ export function createImport(db, args) {
   });
 }
 
-const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : provider === 'replyio' ? replyio.REPLYIO_PROJECT : args.project_id);
 
 /**
  * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
@@ -82,7 +83,7 @@ export function pickLeads(db, args, provider = 'explee') {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || provider === 'replyio' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -92,8 +93,9 @@ export function pickLeads(db, args, provider = 'explee') {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = provider === 'coldrig' ? importOptions(args)
+  const options = provider === 'replyio' ? replyio.importOptions(args) : provider === 'coldrig' ? importOptions(args)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
+  if (provider === 'replyio') replyio.assertVariables(options, leads);
   return { slice, leads, options };
 }
 
@@ -172,7 +174,9 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
  */
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
-  if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
+  const vendor = providerOf(db, imp.account_id);
+  if (vendor === 'replyio') return runReplyioImport(db, imp, client);
+  if (vendor === 'coldrig') return runColdrigImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -227,6 +231,43 @@ async function runColdrigImport(db, imp, client) {
       return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
     }
     return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+/**
+ * Reply.io: krijon sekuencen me tekstin tone (POST /v3/sequences, stop-on-reply eksplicit, e PA nisur: statusi "new"), pastaj shton kontaktet
+ * (POST /v3/contacts/import me options.sequenceId). Nuk nis asgje: e nis nje njeri me campaign_action start. task_id mban id e sekuences.
+ * Rifillimi eshte i sigurt: sekuenca krijohet me Idempotency-Key, kontaktet qe ekzistojne nuk mbishkruhen dhe nuk futen dy here.
+ */
+async function runReplyioImport(db, imp, client) {
+  const opts = JSON.parse(imp.options ?? '{}');
+  let sid = imp.task_id;
+  try {
+    if (!sid) {
+      if (opts.existingSequenceId) {
+        await replyio.prepareExisting(client, opts.existingSequenceId);
+        sid = String(opts.existingSequenceId);
+      } else {
+        const known = await replyio.knownVariables(client);
+        const out = await withRetry(() => client.post('/v3/sequences', replyio.sequenceBody(imp.name, opts, known), { 'Idempotency-Key': replyio.importKey(imp) }));
+        if (out?.id === undefined || out?.id === null) { release(db, imp.id); return setImport(db, imp.id, { status: 'empty', result: out ?? null, error: null }); }
+        sid = String(out.id);
+      }
+      setImport(db, imp.id, { status: 'created_not_stopped', task_id: sid, campaign_id: replyio.campaignKey(sid), result: { sequence_id: sid }, error: null });
+    }
+    const tokens = await replyio.ensureCustomFields(client, replyio.tokensOf(opts.sequence));
+    const totals = await withRetry(() => replyio.addContacts(client, sid, JSON.parse(imp.leads), tokens));
+    if (totals.added + totals.updated + totals.skipped === 0) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'empty', result: { sequence_id: sid, ...totals }, error: totals.errors.join(' | ').slice(0, 2000) || null });
+    }
+    return setImport(db, imp.id, { status: 'stopped', result: { sequence_id: sid, ...totals }, error: null });
+  } catch (error) {
+    if (!isTransient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: sid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
   }
 }
 

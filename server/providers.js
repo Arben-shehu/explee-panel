@@ -4,11 +4,12 @@ import { syncAccount as expleeSync } from './sync.js';
 import * as krabat from './krabat.js';
 import * as distribute from './distribute.js';
 import * as coldrig from './coldrig.js';
+import * as replyio from './replyio.js';
 
-export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig'];
-const OTHER = { krabat, distribute, coldrig };
+export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig', 'replyio'];
+const OTHER = { krabat, distribute, coldrig, replyio };
 
-export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig' };
+export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig', replyio: 'Reply.io' };
 
 export function otherProvider(name) {
   return Object.hasOwn(OTHER, name) ? OTHER[name] : null;
@@ -40,9 +41,9 @@ export function assertExplee(db, accountId, what) {
   if (p !== 'explee') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
 }
 
-/** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre) dhe ColdRig (fushate nga offer + sequence jone). Kthen ofruesin. */
+/** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre), ColdRig (fushate nga offer + sequence jone) dhe Reply.io (sekuence jone, e pa nisur). Kthen ofruesin. */
 export function assertImportable(db, accountId, what) {
   const p = providerOf(db, accountId);
-  if (p !== 'explee' && p !== 'coldrig') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+  if (p !== 'explee' && p !== 'coldrig' && p !== 'replyio') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig (ose Reply.io); llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
   return p;
 }

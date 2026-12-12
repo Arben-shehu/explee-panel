@@ -67,7 +67,7 @@ export const TOOLS = {
     run: ({ db }) => db.prepare('SELECT * FROM accounts ORDER BY id').all().map(accountRow),
   },
   add_account: {
-    description: 'Shton nje llogari (provider: explee | krabat | distribute | coldrig, parazgjedhja explee). Verifikon key-n te ofruesi dhe ben sync menjehere.',
+    description: 'Shton nje llogari (provider: explee | krabat | distribute | coldrig | replyio, parazgjedhja explee). Verifikon key-n te ofruesi dhe ben sync menjehere.',
     input: { name: str, api_key: str, provider: { type: 'string', enum: PROVIDERS } }, required: ['name', 'api_key'],
     run: async (ctx, { name, api_key, provider }) => {
       const key = String(api_key).trim();
@@ -265,22 +265,26 @@ Explee: project_id + instructions/followup_instructions/language (Explee shkruan
 ColdRig: ne dergojme offer (1-2000) dhe sequence = [{subject (vetem hapi 1, pa "Re:"; hapat e tjere e trashegojne), body, delay_days 0-60}], deri 10 hapa; project_id nuk duhet.
 Variablat ne subject/body: {{firstName}} (first_name), {{company}} (company_name), {{last_name}}, {{job_title}}, {{company_domain}}, {{country}} dhe cdo kolone tjeter e CSV-se si {{emri_i_kolones}}; nje variabel duhet te kete vlere te cdo lead-i ose ColdRig e refuzon (400).
 ColdRig dergon me stopOnReply ALWAYS ON (kush pergjigjet nuk merr follow-up; biseden e marrim nga mailbox-i yne) dhe shton vete futerin e cregjistrimit.
+Reply.io: sequence si me ColdRig (offer nuk duhet; variablat {{firstName}}, {{company}}, {{last_name}}, {{job_title}}, {{country}} dhe {{kolona_e_CSV}} kalojne te variablat e Reply.io, kolonat e tjera krijohen si fusha te personalizuara), ose existing_sequence_id (sekuence ekzistuese jo aktive, shtohen vetem kontaktet); email_account_ids/schedule_id opsionale. Sekuenca krijohet e PA nisur, stop-on-reply eksplicit (markAsFinished); nise me campaign_action start. preview_only nuk ekziston per Reply.io.
 preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e renderuara (3 lead-et e pare), NUK cakton email dhe NUK regjistron import. Bej preview para cdo nisjeje te vertete.`,
     input: {
       csv_id: int, ...acc, project_id: { ...int, description: 'Vetem Explee' }, name: str, emails: { type: 'array', items: str }, from: int, to: int,
       instructions: str, followup_instructions: str, language: { ...str, description: 'p.sh. it, en-US, de, fr, es' },
       offer: { ...str, description: 'Vetem ColdRig: oferta, 1-2000 shkronja' },
-      sequence: { type: 'array', description: 'Vetem ColdRig: hapat e email-it', items: { type: 'object', properties: { subject: str, body: str, delay_days: int }, required: ['body'] } },
+      sequence: { type: 'array', description: 'Vetem ColdRig dhe Reply.io: hapat e email-it', items: { type: 'object', properties: { subject: str, body: str, delay_days: int }, required: ['body'] } },
       timezone: { ...str, description: 'Vetem ColdRig: IANA, p.sh. Europe/Rome (parazgjedhja UTC)' },
       send_window: { type: 'object', description: 'Vetem ColdRig, ne timezone: {start_hour 0-23, end_hour 0-23 (e perfshire), days [0=e diel..6]}; parazgjedhja 8-16 H-P', properties: { start_hour: int, end_hour: int, days: { type: 'array', items: int } } },
       signature: { type: 'object', description: 'Vetem ColdRig: nenshkrimi {name, details, website, logoUrl}', properties: { name: str, details: str, website: str, logoUrl: str } },
       list_source: { ...str, description: 'Vetem ColdRig: nga vjen lista (nje fjali)' },
+      existing_sequence_id: { ...int, description: 'Vetem Reply.io: id e nje sekuence ekzistuese (jo aktive) ne vend te sequence' },
+      email_account_ids: { type: 'array', items: int, description: 'Vetem Reply.io: id e mailbox-eve te Reply.io per sekuencen e re' }, schedule_id: { ...int, description: 'Vetem Reply.io: orari (schedule) i sekuences' },
       preview_only: { type: 'boolean', description: 'Vetem ColdRig: dry run, pa caktuar asgje' },
     },
     required: ['csv_id', 'account_id', 'name'],
     run: (ctx, args) => {
       const provider = assertImportable(ctx.db, args.account_id, 'import_leads');
-      if (provider === 'coldrig') {
+      if (provider === 'replyio' && args.preview_only) throw Object.assign(new Error('Reply.io nuk ka preview_only; shiko tekstin ne Reply.io para se ta nisesh'), { status: 400 });
+      if (provider === 'coldrig' || provider === 'replyio') {
         if (args.preview_only) return previewImport(ctx.db, args, ctx.client(args.account_id));
         const out = createImport(ctx.db, args);
         ctx.startImport(out.import_id, args.account_id);
@@ -312,7 +316,7 @@ preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e rend
     },
   },
   explee_request: {
-    description: 'Akses i plote ne API-n e ofruesit te llogarise (Explee https://api.explee.com/public/api/docs, Krabat https://app.krabat.ai/api/v1, distribute.you https://api.distribute.you, ColdRig https://api.coldrig.dev), me key-n e saj. path fillon me /, p.sh. /autogtm/billing (Explee), /contract (Krabat), /v1/me (distribute), /account (ColdRig). Emri mbetet explee_request per MCP-te ekzistuese.',
+    description: 'Akses i plote ne API-n e ofruesit te llogarise (Explee https://api.explee.com/public/api/docs, Krabat https://app.krabat.ai/api/v1, distribute.you https://api.distribute.you, ColdRig https://api.coldrig.dev, Reply.io https://api.reply.io), me key-n e saj. path fillon me /, p.sh. /autogtm/billing (Explee), /contract (Krabat), /v1/me (distribute), /account (ColdRig), /v3/whoami (Reply.io). Emri mbetet explee_request per MCP-te ekzistuese.',
     input: { ...acc, method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] }, path: str, query: { type: 'object' }, body: { type: 'object' }, idempotency_key: str },
     required: ['account_id', 'method', 'path'],
     run: (ctx, { account_id, method, path: p, query, body, idempotency_key }) => ctx.client(account_id)
