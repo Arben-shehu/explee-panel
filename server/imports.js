@@ -5,6 +5,7 @@
 import { nowIso, tx } from './db.js';
 import { assertImportable, providerOf } from './providers.js';
 import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
+import * as smartlead from './smartlead.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -63,7 +64,7 @@ export function createImport(db, args) {
   });
 }
 
-const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : provider === 'smartlead' ? smartlead.SMARTLEAD_PROJECT : args.project_id);
 
 /**
  * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
@@ -82,7 +83,7 @@ export function pickLeads(db, args, provider = 'explee') {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || provider === 'smartlead' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -92,7 +93,7 @@ export function pickLeads(db, args, provider = 'explee') {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = provider === 'coldrig' ? importOptions(args)
+  const options = provider === 'coldrig' ? importOptions(args) : provider === 'smartlead' ? smartlead.importOptions(args)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
   return { slice, leads, options };
 }
@@ -102,7 +103,7 @@ export function pickLeads(db, args, provider = 'explee') {
  * Pa Idempotency-Key (ColdRig nuk e regjistron preview-n).
  */
 export async function previewImport(db, args, client) {
-  assertImportable(db, args.account_id, 'Importi');
+  if (assertImportable(db, args.account_id, 'Importi') !== 'coldrig') throw Object.assign(new Error('preview_only funksionon vetem per ColdRig'), { status: 400 });
   const { slice, leads, options } = pickLeads(db, args, 'coldrig');
   const preview = await client.post('/campaigns', launchBody(args.name, options, leads, { previewOnly: true }));
   return { preview: true, leads: leads.length, already_assigned_or_contacted: slice.length - leads.length, coldrig: preview, samples: preview?.samples ?? [] };
@@ -172,7 +173,9 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
  */
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
-  if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
+  const provider = providerOf(db, imp.account_id);
+  if (provider === 'coldrig') return runColdrigImport(db, imp, client);
+  if (provider === 'smartlead') return runSmartleadImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -227,6 +230,26 @@ async function runColdrigImport(db, imp, client) {
       return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
     }
     return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+/**
+ * Smartlead: krijohet DRAFTED (nuk dergon asgje), ndaj nuk ka nevoje per pause; fushata nis vetem kur e nisim ne me start.
+ * task_id mban id e fushates ne Smartlead, result.progress hapat e kryer (sekuenca, rregullimet, mailboxet, lead-et) qe nje rinisje te vazhdoje ku mbeti.
+ * Vetem nje pergjigje e prere 4xx para krijimit i liron email-et; cdo gje tjeter i mban te rezervuara dhe provohet perseri.
+ */
+async function runSmartleadImport(db, imp, client) {
+  const progress = JSON.parse(imp.result ?? '{}').progress ?? {};
+  const save = (p) => setImport(db, imp.id, { result: { progress: p }, task_id: p.campaignId ?? null, ...(p.campaignId ? { campaign_id: smartlead.campaignKey(p.campaignId), status: 'created_not_stopped' } : {}) });
+  try {
+    const cid = await smartlead.buildCampaign(client, imp, JSON.parse(imp.options ?? '{}'), JSON.parse(imp.leads), progress, save);
+    return setImport(db, imp.id, { status: 'stopped', result: { progress, campaign: cid, drafted: true }, error: null });
+  } catch (error) {
+    if (!progress.campaignId && !isTransient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: progress.campaignId ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
   }
 }
 
