@@ -178,6 +178,6 @@ test('smartlead import validates the sequence and refuses preview without reserv
   await assert.rejects(callTool(ctx, 'import_leads', base), /sequence kerkohet/);
   await assert.rejects(callTool(ctx, 'import_leads', { ...base, sequence: [{ subject: 'Re: x', body: 'b', delay_days: 0 }] }), /nuk fillon me "Re:"/);
   await assert.rejects(callTool(ctx, 'import_leads', { ...base, sequence: SEQ, email_account_ids: ['x'] }), /email_account_ids/);
-  await assert.rejects(callTool(ctx, 'import_leads', { ...base, sequence: SEQ, preview_only: true }), /vetem per ColdRig/);
+  await assert.rejects(callTool(ctx, 'import_leads', { ...base, sequence: SEQ, preview_only: true }), /preview_only nuk ekziston per Smartlead/);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM assigned_emails').get().n, 0);
 });

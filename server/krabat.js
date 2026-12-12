@@ -10,6 +10,9 @@ import { mergeHotLeads } from './sync.js';
 import { ACTIVE, clip, finishSync, first, later, listOf, lower, makeBearerClient, num, saveCampaign, saveProject, stableId } from './vendor.js';
 
 export const KRABAT_BASE = 'https://app.krabat.ai/api/v1';
+export const API_BASE = KRABAT_BASE;
+export const API_PATH = '/contract';
+export const ACTION_DOC = 'start kerkon daily_budget_usd dhe vepron mbi workspace-in; stop = pause';
 export const createClient = (key, opts) => makeBearerClient('Krabat', KRABAT_BASE, key, opts);
 
 const MAX_PAGES = 20; // 50 email per faqe

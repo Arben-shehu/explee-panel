@@ -239,3 +239,59 @@ export const importKey = (imp) => `lead-marketing-import-${imp.id}-${imp.created
 export const isRefusal = (e) => e.status === 409 && e.body?.code === 'duplicate_campaign';
 
 export const campaignKey = (cid) => stableId(`coldrig/${cid}`);
+
+/* ---- Grepa e importit (shiko providers.js / imports.js): ofruesi e mban vete kodin e tij ---- */
+const int = { type: 'integer' };
+const str = { type: 'string' };
+
+export const PROJECT = COLDRIG_PROJECT;
+export const API_BASE = COLDRIG_BASE;
+export const API_PATH = '/account';
+export const ACTION_DOC = 'start = resume, stop = pause, pa archive';
+export const IMPORT_DOC = `ColdRig: ne dergojme offer (1-2000) dhe sequence = [{subject (vetem hapi 1, pa "Re:"; hapat e tjere e trashegojne), body, delay_days 0-60}], deri 10 hapa; project_id nuk duhet.
+Variablat ne subject/body: {{firstName}} (first_name), {{company}} (company_name), {{last_name}}, {{job_title}}, {{company_domain}}, {{country}} dhe cdo kolone tjeter e CSV-se si {{emri_i_kolones}}; nje variabel duhet te kete vlere te cdo lead-i ose ColdRig e refuzon (400).
+ColdRig dergon me stopOnReply ALWAYS ON (kush pergjigjet nuk merr follow-up; biseden e marrim nga mailbox-i yne) dhe shton vete futerin e cregjistrimit.
+preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e renderuara (3 lead-et e pare), NUK cakton email dhe NUK regjistron import. Bej preview para cdo nisjeje te vertete.`;
+export const IMPORT_INPUT = {
+  offer: { ...str, description: 'Oferta, 1-2000 shkronja' },
+  sequence: { type: 'array', description: 'Hapat e email-it', items: { type: 'object', properties: { subject: str, body: str, delay_days: int }, required: ['body'] } },
+  timezone: { ...str, description: 'IANA, p.sh. Europe/Rome (parazgjedhja UTC)' },
+  send_window: { type: 'object', description: 'Ne timezone: {start_hour 0-23, end_hour 0-23 (e perfshire), days [0=e diel..6]}; parazgjedhja 8-16 H-P', properties: { start_hour: int, end_hour: int, days: { type: 'array', items: int } } },
+  signature: { type: 'object', description: 'Nenshkrimi {name, details, website, logoUrl}', properties: { name: str, details: str, website: str, logoUrl: str } },
+  list_source: { ...str, description: 'Nga vjen lista (nje fjali)' },
+  preview_only: { type: 'boolean', description: 'Vetem ColdRig: dry run, pa caktuar asgje' },
+};
+
+/** preview_only: i njejti filtër (e ben imports.js), `previewOnly: true`, pa Idempotency-Key (ColdRig nuk e regjistron preview-n). Kthen fushat shtese te pergjigjes. */
+export async function previewImport(client, args, options, leads) {
+  const preview = await client.post('/campaigns', launchBody(args.name, options, leads, { previewOnly: true }));
+  return { coldrig: preview, samples: preview?.samples ?? [] };
+}
+
+/**
+ * ColdRig: POST /campaigns krijon DHE aktivizon, ndaj menjehere e pauzojme (si Explee: nis kur e nisim ne me start = resume).
+ * task_id mban campaignId te ColdRig, campaign_id id e panelit. Vetem nje pergjigje e prere (4xx, edhe duplicate_campaign) i liron email-et;
+ * cdo gje e pasigurt i mban te rezervuara dhe provohet perseri me te njejtin Idempotency-Key.
+ */
+export async function runImport(db, imp, client, h) {
+  let cid = imp.task_id;
+  const transient = (e) => h.isTransient(e) && !isRefusal(e);
+  const retry = async (fn) => { for (let i = 1; ; i += 1) { try { return await fn(); } catch (e) { if (!transient(e) || i >= 5) throw e; await h.sleep(Math.min(h.timing.pollMs * 2 ** i, 60_000)); } } };
+  try {
+    if (!cid) {
+      const out = await retry(() => client.post('/campaigns', launchBody(imp.name, JSON.parse(imp.options ?? '{}'), JSON.parse(imp.leads)), { 'Idempotency-Key': importKey(imp) }));
+      cid = out?.campaignId ? String(out.campaignId) : null;
+      if (!cid) { h.release(db, imp.id); return h.setImport(db, imp.id, { status: 'empty', result: out ?? null, error: null }); }
+      h.setImport(db, imp.id, { status: 'created_not_stopped', task_id: cid, campaign_id: campaignKey(cid), result: out, error: null });
+    }
+    // stopOnReply eshte gjithmone ne launchBody; fushata pauzohet menjehere (nuk dergon pa start)
+    await retry(() => client.post(`/campaigns/${encodeURIComponent(cid)}/pause`));
+    return h.setImport(db, imp.id, { status: 'stopped', error: null });
+  } catch (error) {
+    if (!cid && !transient(error)) {
+      h.release(db, imp.id);
+      return h.setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return h.setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}

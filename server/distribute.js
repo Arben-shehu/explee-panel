@@ -10,6 +10,8 @@ import { mergeHotLeads } from './sync.js';
 import { ACTIVE, clip, finishSync, first, later, listOf, lower, makeBearerClient, num, saveCampaign, saveProject, stableId } from './vendor.js';
 
 export const DISTRIBUTE_BASE = 'https://api.distribute.you';
+export const API_BASE = DISTRIBUTE_BASE;
+export const API_PATH = '/v1/me';
 export const createClient = (key, opts) => makeBearerClient('distribute.you', DISTRIBUTE_BASE, key, opts);
 
 const CHECK_PER_SYNC = 100; // bisedat e lexuara per sync (nje thirrje secila)

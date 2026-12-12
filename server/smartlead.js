@@ -295,3 +295,41 @@ export async function buildCampaign(client, imp, options, leads, progress, save)
   }
   return cid;
 }
+
+/* ---- Grepa e importit (shiko providers.js / imports.js): ofruesi e mban vete kodin e tij ---- */
+const int = { type: 'integer' };
+const str = { type: 'string' };
+
+export const PROJECT = SMARTLEAD_PROJECT;
+export const API_BASE = SMARTLEAD_BASE;
+export const API_PATH = '/campaigns';
+export const ACTION_DOC = 'start/stop = status START/PAUSED';
+export const IMPORT_DOC = 'Smartlead: sequence = [{subject (hapi 1), body, delay_days}] si ColdRig (pa offer); {{firstName}}/{{company}} kthehen ne {{first_name}}/{{company_name}}, cdo kolone tjeter e CSV-se = {{kolona}}; opsionale email_account_ids (mailboxet e Smartlead), timezone, send_window, unsubscribe_text. Krijon DRAFTED me stop-on-reply ON (REPLY_TO_AN_EMAIL); nis me campaign_action start (kerkon mailboxe te lidhura).';
+export const IMPORT_INPUT = {
+  sequence: { type: 'array', description: 'Hapat e email-it', items: { type: 'object', properties: { subject: str, body: str, delay_days: int }, required: ['body'] } },
+  timezone: { ...str, description: 'IANA, p.sh. Europe/Rome' },
+  send_window: { type: 'object', description: 'Ne timezone: {start_hour, end_hour, days}', properties: { start_hour: int, end_hour: int, days: { type: 'array', items: int } } },
+  email_account_ids: { type: 'array', description: 'Id e mailboxeve te Smartlead qe i bashkengjiten fushates', items: int },
+  unsubscribe_text: { ...str, description: 'Teksti i cregjistrimit' },
+};
+
+/**
+ * Smartlead: krijohet DRAFTED (nuk dergon asgje), ndaj nuk ka nevoje per pause; fushata nis vetem kur e nisim ne me start.
+ * task_id mban id e fushates ne Smartlead, result.progress hapat e kryer (sekuenca, rregullimet, mailboxet, lead-et) qe nje rinisje te vazhdoje ku mbeti.
+ * Vetem nje pergjigje e prere 4xx para krijimit i liron email-et; cdo gje tjeter i mban te rezervuara dhe provohet perseri.
+ */
+export async function runImport(db, imp, client, h) {
+  const progress = JSON.parse(imp.result ?? '{}').progress ?? {};
+  const save = (p) => h.setImport(db, imp.id, { result: { progress: p }, task_id: p.campaignId ?? null, ...(p.campaignId ? { campaign_id: campaignKey(p.campaignId), status: 'created_not_stopped' } : {}) });
+  try {
+    // stop-on-reply (REPLY_TO_AN_EMAIL) vendoset ne settingsBody, fushata mbetet DRAFTED
+    const cid = await buildCampaign(client, imp, JSON.parse(imp.options ?? '{}'), JSON.parse(imp.leads), progress, save);
+    return h.setImport(db, imp.id, { status: 'stopped', result: { progress, campaign: cid, drafted: true }, error: null });
+  } catch (error) {
+    if (!progress.campaignId && !h.isTransient(error)) {
+      h.release(db, imp.id);
+      return h.setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return h.setImport(db, imp.id, { status: progress.campaignId ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}

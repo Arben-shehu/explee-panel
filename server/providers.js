@@ -1,4 +1,4 @@
-/** Cili ofrues ka cdo llogari. Explee mbetet rruga e vjeter; Krabat, distribute.you dhe ColdRig jane te hollat. */
+/** Cili ofrues ka cdo llogari. Explee mbetet rruga e vjeter; te tjeret jane module me grepa opsionale (PROJECT, importOptions, runImport, previewImport, IMPORT_DOC, IMPORT_INPUT, ACTION_DOC, API_BASE, API_PATH). */
 import { createClient as expleeClient } from './explee.js';
 import { syncAccount as expleeSync } from './sync.js';
 import * as krabat from './krabat.js';
@@ -41,9 +41,15 @@ export function assertExplee(db, accountId, what) {
   if (p !== 'explee') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
 }
 
-/** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre) dhe ColdRig (fushate nga offer + sequence jone). Kthen ofruesin. */
+/** Ofruesit qe mund te importojne: Explee dhe cdo moduli qe eksporton `runImport` (shiko imports.js). */
+export const importable = (p) => p === 'explee' || typeof otherProvider(p)?.runImport === 'function';
+
+/** Moduli i ofruesve te importueshem (pa Explee), ne renditjen e PROVIDERS: per pershkrimin dhe fushat e import_leads. */
+export const importVendors = () => PROVIDERS.filter((p) => p !== 'explee' && importable(p)).map((p) => ({ name: p, label: LABEL[p], mod: otherProvider(p) }));
+
+/** Import lead-esh: Explee (fushate e ndalur nga AI-ja e tyre) ose nje ofrues me `runImport` (fushate nga sequence jone). Kthen ofruesin. */
 export function assertImportable(db, accountId, what) {
   const p = providerOf(db, accountId);
-  if (p !== 'explee' && p !== 'coldrig' && p !== 'smartlead') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee ose ColdRig ose Smartlead; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+  if (!importable(p)) throw Object.assign(new Error(`${what} funksionon vetem per llogari ${PROVIDERS.filter(importable).map((x) => LABEL[x]).join(' ose ')}; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
   return p;
 }
