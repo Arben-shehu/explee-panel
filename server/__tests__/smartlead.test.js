@@ -159,7 +159,9 @@ test('smartlead import creates campaign, sequence, settings with stop-on-reply, 
   assert.ok(!settings.track_settings.includes('DONT_TRACK_REPLY_TO_AN_EMAIL'));
   assert.deepEqual(calls.findLast((x) => x.key === 'POST /campaigns/77/schedule').body, { timezone: 'Europe/Rome', days_of_the_week: [1, 2], start_hour: '09:00', end_hour: '17:00', min_time_btw_emails: 3 });
   assert.deepEqual(calls.findLast((x) => x.key === 'POST /campaigns/77/email-accounts').body, { email_account_ids: [5, 6] });
-  const leads = calls.findLast((x) => x.key === 'POST /campaigns/77/leads').body.lead_list;
+  const addBody = calls.findLast((x) => x.key === 'POST /campaigns/77/leads').body;
+  assert.deepEqual(addBody.settings, { return_lead_ids: false, ignore_global_block_list: false, ignore_unsubscribe_list: false, ignore_community_bounce_list: false, ignore_duplicate_leads_in_other_campaign: false });
+  const leads = addBody.lead_list;
   assert.deepEqual(leads.map((l) => l.email), ['b@x.it', 'c@x.it']);
   assert.equal(leads[0].custom_fields.job_title, 'Titolare');
   assert.equal(leads[0].custom_fields.city, 'Bari');

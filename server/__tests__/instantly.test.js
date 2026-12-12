@@ -164,6 +164,7 @@ test('instantly import creates a draft campaign with stop_on_reply and our copy,
   assert.equal(steps[1].variants[0].subject, '');
   const add = calls.findLast((x) => x.key === 'POST /api/v2/leads/add').body;
   assert.equal(add.campaign_id, NEW);
+  assert.equal(add.skip_if_in_workspace, true, 'never re-add a contact Instantly already holds (unsubscribed, bounced, blocklisted)');
   assert.deepEqual(add.leads.map((l) => l.email), ['b@x.it', 'c@x.it']);
   assert.deepEqual(add.leads[0], { email: 'b@x.it', first_name: 'Titolare', company_name: 'Lido B', last_name: 'Lido B', job_title: 'Titolare', website: 'x.it', custom_variables: { last_name: 'Lido B', job_title: 'Titolare', company_domain: 'x.it', city: 'Bari' } });
   assert.match(add.idempotency_key, /^lm-import-\d+-.+-b1$/);

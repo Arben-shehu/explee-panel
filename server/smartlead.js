@@ -28,6 +28,8 @@ export function createClient(key, opts) {
 export const SMARTLEAD_PROJECT = stableId('smartlead/account');
 const MAX_PAGES = 100;
 const enc = encodeURIComponent;
+/** Lista globale e bllokimit, cregjistrimet, bounce-t e komunitetit dhe lead-et e fushatave te tjera respektohen gjithmone (kurre mos i anashkalo). */
+const RESPECT_SUPPRESSION = { ignore_global_block_list: false, ignore_unsubscribe_list: false, ignore_community_bounce_list: false, ignore_duplicate_leads_in_other_campaign: false };
 const ADD_CHUNK = 400; // docs: deri 1000 per kerkese; mbajme 400 per te qene ne anen e sigurt
 
 /** GET /users/get-by-api-key -> {data:{name,email,plan_details:{plan_type}}} (SUPOZIM: lexohet edhe pa mbeshtjellesin `data`). */
@@ -289,7 +291,7 @@ export async function buildCampaign(client, imp, options, leads, progress, save)
   if (sched && !progress.schedule) { await client.post(`/campaigns/${id}/schedule`, sched); progress.schedule = true; await save(progress); }
   if (options.emailAccountIds && !progress.accounts) { await client.post(`/campaigns/${id}/email-accounts`, { email_account_ids: options.emailAccountIds }); progress.accounts = true; await save(progress); }
   for (let at = progress.leads ?? 0; at < leads.length; at += ADD_CHUNK) {
-    await client.post(`/campaigns/${id}/leads`, { lead_list: leads.slice(at, at + ADD_CHUNK).map(leadInput), settings: { return_lead_ids: false } });
+    await client.post(`/campaigns/${id}/leads`, { lead_list: leads.slice(at, at + ADD_CHUNK).map(leadInput), settings: { return_lead_ids: false, ...RESPECT_SUPPRESSION } });
     progress.leads = Math.min(at + ADD_CHUNK, leads.length);
     await save(progress);
   }

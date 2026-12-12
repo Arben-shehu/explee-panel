@@ -320,6 +320,7 @@ export const IMPORT_INPUT = {
  * Nese krijimi ktheu status aktiv (nuk pritet), e pauzojme menjehere. Nje 4xx pasi fushata ekziston e kalon importin ne `failed` dhe i mban
  * email-et te rezervuara (lead-e mund te jene futur pjeserisht); gjithcka e pasigurt provohet perseri.
  */
+// skip_if_in_workspace: nje kontakt qe Instantly e ka tashme (cregjistruar, bounce, ose ne blocklist) nuk rifutet kurre ne nje fushate.
 export async function runImport(db, imp, client, h) {
   let cid = imp.task_id;
   try {
@@ -332,7 +333,7 @@ export async function runImport(db, imp, client, h) {
     }
     const total = { leads_uploaded: 0, duplicated_leads: 0, in_blocklist: 0, invalid_email_count: 0, skipped_count: 0, batches: 0 };
     for (const [n, part] of batches(JSON.parse(imp.leads), MAX_BATCH).entries()) {
-      const r = await h.withRetry(() => client.post('/leads/add', { campaign_id: cid, leads: part.map(leadInput), idempotency_key: batchKey(imp, n + 1) }));
+      const r = await h.withRetry(() => client.post('/leads/add', { campaign_id: cid, leads: part.map(leadInput), skip_if_in_workspace: true, idempotency_key: batchKey(imp, n + 1) }));
       for (const k of Object.keys(total)) total[k] += Number(r?.[k] ?? 0);
       total.batches += 1;
     }
