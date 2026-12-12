@@ -73,6 +73,8 @@ function importInputs() {
   for (const v of importVendors()) {
     for (const [k, schema] of Object.entries(v.mod.IMPORT_INPUT ?? {})) {
       (users[k] ??= []).push(v.label);
+      // Nje fushe e perbashket me tipe te ndryshem elementesh (p.sh. ID numerike te nje ofruesi, tekst te tjetrit) pranon cdo element.
+      if (out[k] && JSON.stringify(out[k].items) !== JSON.stringify(schema.items)) out[k] = { ...out[k], items: {} };
       out[k] ??= schema;
     }
   }

@@ -10,7 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { ConfirmButton, EmptyRow, ErrorAlert, PromptButton } from '@/components/common.jsx';
 
 /** Ofruesit e mbeshtetur (vlera = PROVIDERS te server/providers.js): nje liste per zgjedhjen dhe per etiketen. */
-const PROVIDER_LIST = [['explee', 'Explee'], ['krabat', 'Krabat'], ['distribute', 'distribute.you'], ['coldrig', 'ColdRig'], ['smartlead', 'Smartlead'], ['instantly', 'Instantly']];
+const PROVIDER_LIST = [['explee', 'Explee'], ['krabat', 'Krabat'], ['distribute', 'distribute.you'], ['coldrig', 'ColdRig'], ['smartlead', 'Smartlead'], ['instantly', 'Instantly'], ['saleshandy', 'Saleshandy']];
 const PROVIDER_LABEL = Object.fromEntries(PROVIDER_LIST);
 
 export default function Accounts({ accounts }) {
