@@ -15,8 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createCrypto, safeEqual } from './crypto.js';
 import { openDb } from './db.js';
-import { createClient } from './explee.js';
-import { syncAccount } from './sync.js';
+import { makeClient, syncFor } from './providers.js';
 import { RESUMABLE, runImport } from './imports.js';
 import { callTool } from './tools.js';
 import { handleMcp } from './mcp.js';
@@ -42,17 +41,17 @@ export function createContext({ db, crypto, fetchImpl }) {
   const importing = new Set();
   const ctx = {
     db, crypto,
-    clientForKey: (key) => createClient(key, { fetchImpl }),
+    clientForKey: (key, provider = 'explee') => makeClient(provider, key, { fetchImpl }),
     client(accountId) {
-      const row = db.prepare('SELECT key_enc FROM accounts WHERE id=?').get(accountId);
+      const row = db.prepare('SELECT key_enc, provider FROM accounts WHERE id=?').get(accountId);
       if (!row) throw Object.assign(new Error(`Llogaria ${accountId} nuk ekziston`), { status: 404 });
-      return ctx.clientForKey(crypto.decrypt(row.key_enc));
+      return ctx.clientForKey(crypto.decrypt(row.key_enc), row.provider);
     },
     syncOne(accountId) {
       if (running.has(accountId)) return running.get(accountId);
       const account = db.prepare('SELECT * FROM accounts WHERE id=?').get(accountId);
       if (!account) return Promise.reject(new Error(`Llogaria ${accountId} nuk ekziston`));
-      const p = syncAccount(db, account, ctx.client(accountId)).finally(() => running.delete(accountId));
+      const p = syncFor(account.provider)(db, account, ctx.client(accountId)).finally(() => running.delete(accountId));
       running.set(accountId, p);
       return p;
     },

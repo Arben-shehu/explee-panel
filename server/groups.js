@@ -5,6 +5,7 @@
  * between its accounts, and its numbers are the sum of its parts.
  */
 import { nowIso, tx } from './db.js';
+import { assertExplee, providerOf } from './providers.js';
 import { ASSIGN_TOOLS, leadStates } from './assign.js';
 import { DETAIL_TOOLS } from './details.js';
 import { createImport } from './imports.js';
@@ -98,6 +99,7 @@ export const GROUP_TOOLS = {
         const now = group(ctx.db, g.id);
         for (const p of parts(ctx.db, g.id)) {
           const body = Object.fromEntries(BRIEF.filter((k) => now[k]).map((k) => [k, now[k]]));
+          if (providerOf(ctx.db, p.account_id) !== 'explee') { pushed.push(`${p.campaign_id}: jo Explee`); continue; }
           pushed.push(await ctx.client(p.account_id).request('PATCH', `/autogtm/campaigns/${p.campaign_id}`, { body }).then(() => p.campaign_id, (e) => `${p.campaign_id}: ${e.message}`));
         }
       }
@@ -118,6 +120,7 @@ export const GROUP_TOOLS = {
     description: 'Shton nje fushate ekzistuese te Explee si pjese te fushates se panelit (llogaria shtohet vete). unlink=true e heq.',
     input: { group_id: int, account_id: int, campaign_id: int, unlink: { type: 'boolean' } }, required: ['group_id', 'account_id', 'campaign_id'],
     run: ({ db }, a) => {
+      assertExplee(db, a.account_id, 'link_campaign');
       if (a.unlink) {
         db.prepare('DELETE FROM campaign_links WHERE group_id=? AND account_id=? AND campaign_id=?').run(a.group_id, a.account_id, a.campaign_id);
         db.prepare('UPDATE imports SET group_id=NULL WHERE group_id=? AND account_id=? AND campaign_id=?').run(a.group_id, a.account_id, a.campaign_id);

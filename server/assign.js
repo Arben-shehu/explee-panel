@@ -77,7 +77,7 @@ export const ASSIGN_TOOLS = {
       const perAccount = Number(args.per_account) || 400;
       const emailsPerLead = Number(args.emails_per_lead) || 3;
       const free = leadStates(db).filter((l) => l.state === 'free' && matches(args)(l));
-      const accounts = db.prepare('SELECT * FROM accounts ORDER BY id').all().filter((a) => !args.account_ids?.length || args.account_ids.includes(a.id));
+      const accounts = db.prepare('SELECT * FROM accounts ORDER BY id').all().filter((a) => (a.provider ?? 'explee') === 'explee' && (!args.account_ids?.length || args.account_ids.includes(a.id)));
       const plannedNow = new Map(db.prepare('SELECT account_id, COUNT(*) n FROM planned GROUP BY account_id').all().map((r) => [r.account_id, r.n]));
       // Leads already in Explee but not mailed yet will spend this balance too.
       const waiting = new Map();

@@ -10,6 +10,8 @@ import { ASSIGN_TOOLS, leadStates, stateLookup } from './assign.js';
 import { DETAIL_TOOLS } from './details.js';
 import { GROUP_TOOLS } from './groups.js';
 import { STATUS_TOOLS, effectiveStatus, leadKey, statusMap } from './status.js';
+import { PROVIDERS, assertExplee, checkProvider, otherProvider, providerOf } from './providers.js';
+import { campaignRaw } from './vendor.js';
 
 const J = (v) => (v ? JSON.parse(v) : null);
 const int = { type: 'integer' };
@@ -18,8 +20,19 @@ const acc = { account_id: { ...int, description: 'ID e llogarise ne panel (list_
 const camp = { ...acc, campaign_id: int };
 
 function accountRow(r) {
-  return { id: r.id, name: r.name, org_name: r.org_name, key: `…${r.key_last4}`, created_at: r.created_at, last_sync_at: r.last_sync_at, last_sync_error: r.last_sync_error };
+  return { id: r.id, name: r.name, provider: r.provider ?? 'explee', org_name: r.org_name, key: `…${r.key_last4}`, created_at: r.created_at, last_sync_at: r.last_sync_at, last_sync_error: r.last_sync_error };
 }
+
+/** Verifikon nje key te ofruesi dhe kthen {org_name, plan}. Rruga e Explee mbetet /me. */
+async function verifyKey(ctx, provider, key) {
+  const other = otherProvider(provider);
+  if (other) return other.verify(ctx.clientForKey(key, provider));
+  const me = await ctx.clientForKey(key).get('/me');
+  return { org_name: me.organization?.name ?? null, plan: me.plan };
+}
+
+/** Rreshti i fushates te vendorit te jo-Explee (raw ka ID-te origjinale). */
+const vendorCampaign = (ctx, accountId, campaignId) => ({ other: otherProvider(providerOf(ctx.db, accountId)), raw: campaignRaw(ctx.db, accountId, campaignId) });
 
 function campaignRow(r) {
   const a = J(r.analytics) ?? {};
@@ -49,20 +62,21 @@ function counts(values) {
 
 export const TOOLS = {
   list_accounts: {
-    description: 'Llogarite Explee ne panel (pa API key).',
+    description: 'Llogarite e panelit (Explee, Krabat, distribute.you), pa API key.',
     input: {},
     run: ({ db }) => db.prepare('SELECT * FROM accounts ORDER BY id').all().map(accountRow),
   },
   add_account: {
-    description: 'Shton nje llogari Explee. Verifikon key-n me /me dhe ben sync menjehere.',
-    input: { name: str, api_key: str }, required: ['name', 'api_key'],
-    run: async (ctx, { name, api_key }) => {
+    description: 'Shton nje llogari (provider: explee | krabat | distribute, parazgjedhja explee). Verifikon key-n te ofruesi dhe ben sync menjehere.',
+    input: { name: str, api_key: str, provider: { type: 'string', enum: PROVIDERS } }, required: ['name', 'api_key'],
+    run: async (ctx, { name, api_key, provider }) => {
       const key = String(api_key).trim();
-      const me = await ctx.clientForKey(key).get('/me');
-      const { lastInsertRowid } = ctx.db.prepare('INSERT INTO accounts (name,key_enc,key_last4,org_name,created_at) VALUES (?,?,?,?,?)')
-        .run(String(name).trim(), ctx.crypto.encrypt(key), key.slice(-4), me.organization?.name ?? null, nowIso());
+      const prov = checkProvider(provider);
+      const who = await verifyKey(ctx, prov, key);
+      const { lastInsertRowid } = ctx.db.prepare('INSERT INTO accounts (name,key_enc,key_last4,org_name,created_at,provider) VALUES (?,?,?,?,?,?)')
+        .run(String(name).trim(), ctx.crypto.encrypt(key), key.slice(-4), who.org_name, nowIso(), prov);
       const sync = await ctx.syncOne(Number(lastInsertRowid));
-      return { id: Number(lastInsertRowid), org: me.organization?.name, plan: me.plan, sync };
+      return { id: Number(lastInsertRowid), provider: prov, org: who.org_name, plan: who.plan, sync };
     },
   },
   update_account: {
@@ -72,7 +86,7 @@ export const TOOLS = {
       if (name) ctx.db.prepare('UPDATE accounts SET name=? WHERE id=?').run(String(name).trim(), account_id);
       if (api_key) {
         const key = String(api_key).trim();
-        await ctx.clientForKey(key).get('/me');
+        await verifyKey(ctx, providerOf(ctx.db, account_id), key);
         ctx.db.prepare('UPDATE accounts SET key_enc=?, key_last4=? WHERE id=?').run(ctx.crypto.encrypt(key), key.slice(-4), account_id);
       }
       return accountRow(ctx.db.prepare('SELECT * FROM accounts WHERE id=?').get(account_id));
@@ -112,10 +126,13 @@ export const TOOLS = {
     },
   },
   campaign_action: {
-    description: 'start | stop | archive | unarchive per nje fushate.',
-    input: { ...camp, action: { type: 'string', enum: ['start', 'stop', 'archive', 'unarchive'] } }, required: ['account_id', 'campaign_id', 'action'],
-    run: async (ctx, { account_id, campaign_id, action }) => {
-      const out = await ctx.client(account_id).post(`/autogtm/campaigns/${campaign_id}/${action}`);
+    description: 'start | stop | archive | unarchive per nje fushate (archive/unarchive vetem Explee). Krabat: start kerkon daily_budget_usd dhe vepron mbi workspace-in; stop = pause.',
+    input: { ...camp, action: { type: 'string', enum: ['start', 'stop', 'archive', 'unarchive'] }, daily_budget_usd: { type: 'number', description: 'Vetem Krabat start: buxheti ditor ne USD' } },
+    required: ['account_id', 'campaign_id', 'action'],
+    run: async (ctx, { account_id, campaign_id, action, daily_budget_usd }) => {
+      const { other, raw } = providerOf(ctx.db, account_id) !== 'explee' ? vendorCampaign(ctx, account_id, campaign_id) : { other: null };
+      const out = other ? await other.campaignAction(ctx.client(account_id), raw, action, { daily_budget_usd })
+        : await ctx.client(account_id).post(`/autogtm/campaigns/${campaign_id}/${action}`);
       await ctx.syncOne(account_id);
       return out;
     },
@@ -123,7 +140,7 @@ export const TOOLS = {
   update_campaign_copy: {
     description: 'Ndryshon brief-in e email-it (instructions, followup_instructions, language). Pa link: Explee i refuzon.',
     input: { ...camp, instructions: str, followup_instructions: str, language: str }, required: ['account_id', 'campaign_id'],
-    run: (ctx, { account_id, campaign_id, ...body }) => ctx.client(account_id).request('PATCH', `/autogtm/campaigns/${campaign_id}`, { body }),
+    run: (ctx, { account_id, campaign_id, ...body }) => assertExplee(ctx.db, account_id, 'update_campaign_copy') ?? ctx.client(account_id).request('PATCH', `/autogtm/campaigns/${campaign_id}`, { body }),
   },
   list_conversations: {
     description: 'Kujt i eshte derguar email dhe kush u pergjigj. filter: replied | need_reply | all.',
@@ -152,21 +169,30 @@ export const TOOLS = {
     },
   },
   get_thread: {
-    description: 'E gjithe biseda me nje kontakt (email-et tona + pergjigjet), live nga Explee.',
+    description: 'E gjithe biseda me nje kontakt (email-et tona + pergjigjet), live nga ofruesi. Per Krabat/distribute person_id = email-i i kontaktit.',
     input: { ...camp, person_id: str }, required: ['account_id', 'campaign_id', 'person_id'],
-    run: (ctx, { account_id, campaign_id, person_id }) => ctx.client(account_id).get(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}`),
+    run: (ctx, { account_id, campaign_id, person_id }) => {
+      if (providerOf(ctx.db, account_id) === 'explee') return ctx.client(account_id).get(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}`);
+      const { other, raw } = vendorCampaign(ctx, account_id, campaign_id);
+      return other.getThread(ctx.client(account_id), raw, person_id);
+    },
   },
   translate_message: {
     description: 'Perkthen ne anglisht nje email te bisedes (tonin ose pergjigjen e lead-it). message_id nga get_thread. Falas, ruhet 30 dite te Explee.',
     input: { ...camp, person_id: str, message_id: str }, required: ['account_id', 'campaign_id', 'person_id', 'message_id'],
-    run: (ctx, { account_id, campaign_id, person_id, message_id }) => ctx.client(account_id)
+    run: (ctx, { account_id, campaign_id, person_id, message_id }) => assertExplee(ctx.db, account_id, 'translate_message') ?? ctx.client(account_id)
       .get(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}/messages/${encodeURIComponent(message_id)}/translation`),
   },
   reply: {
     description: 'I pergjigjet nje kontakti qe ka shkruar (vetem tekst).',
     input: { ...camp, person_id: str, body_text: str }, required: ['account_id', 'campaign_id', 'person_id', 'body_text'],
     run: async (ctx, { account_id, campaign_id, person_id, body_text }) => {
-      const out = await ctx.client(account_id).post(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}/reply`, { body_text });
+      let out;
+      if (providerOf(ctx.db, account_id) === 'explee') out = await ctx.client(account_id).post(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}/reply`, { body_text });
+      else {
+        const { other, raw } = vendorCampaign(ctx, account_id, campaign_id);
+        out = await other.reply(ctx.client(account_id), raw, person_id, body_text);
+      }
       await ctx.syncOne(account_id);
       return out;
     },
@@ -241,6 +267,7 @@ export const TOOLS = {
     },
     required: ['csv_id', 'account_id', 'project_id', 'name'],
     run: (ctx, args) => {
+      assertExplee(ctx.db, args.account_id, 'import_leads');
       const out = createImport(ctx.db, args);
       ctx.startImport(out.import_id, args.account_id);
       return { ...out, status: 'queued' };
@@ -266,7 +293,7 @@ export const TOOLS = {
     },
   },
   explee_request: {
-    description: 'Akses i plote: cdo endpoint i Explee Public API (https://api.explee.com/public/api/docs) me key-n e llogarise. path fillon me /, p.sh. /autogtm/billing.',
+    description: 'Akses i plote ne API-n e ofruesit te llogarise (Explee https://api.explee.com/public/api/docs, Krabat https://app.krabat.ai/api/v1, distribute.you https://api.distribute.you), me key-n e saj. path fillon me /, p.sh. /autogtm/billing (Explee), /contract (Krabat), /v1/me (distribute). Emri mbetet explee_request per MCP-te ekzistuese.',
     input: { ...acc, method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] }, path: str, query: { type: 'object' }, body: { type: 'object' }, idempotency_key: str },
     required: ['account_id', 'method', 'path'],
     run: (ctx, { account_id, method, path: p, query, body, idempotency_key }) => ctx.client(account_id)

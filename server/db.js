@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS held (email TEXT PRIMARY KEY, reason TEXT, created_at
 
 /** Columns added after the first deploy; ALTER only when missing. */
 const COLUMNS = {
-  accounts: ['billing TEXT'],
+  accounts: ['billing TEXT', "provider TEXT NOT NULL DEFAULT 'explee'"],
   planned: ['group_id INTEGER'],
   imports: ['group_id INTEGER'],
   contacts: ['company_name TEXT', 'company_domain TEXT', 'job_title TEXT', 'phone TEXT', 'country TEXT', 'lead_checked_at TEXT', 'email_masked TEXT'],

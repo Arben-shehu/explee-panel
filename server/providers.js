@@ -1,0 +1,40 @@
+/** Cili ofrues ka cdo llogari. Explee mbetet rruga e vjeter; Krabat dhe distribute.you jane te hollat. */
+import { createClient as expleeClient } from './explee.js';
+import { syncAccount as expleeSync } from './sync.js';
+import * as krabat from './krabat.js';
+import * as distribute from './distribute.js';
+
+export const PROVIDERS = ['explee', 'krabat', 'distribute'];
+const OTHER = { krabat, distribute };
+
+export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you' };
+
+export function otherProvider(name) {
+  return Object.hasOwn(OTHER, name) ? OTHER[name] : null;
+}
+
+export function checkProvider(name) {
+  const p = name === undefined || name === null || name === '' ? 'explee' : String(name);
+  if (!PROVIDERS.includes(p)) throw Object.assign(new Error(`Ofrues i panjohur: ${p} (${PROVIDERS.join(', ')})`), { status: 400 });
+  return p;
+}
+
+export function makeClient(provider, key, opts) {
+  return (otherProvider(provider)?.createClient ?? expleeClient)(key, opts);
+}
+
+export function syncFor(provider) {
+  return otherProvider(provider)?.syncAccount ?? expleeSync;
+}
+
+export function providerOf(db, accountId) {
+  const r = db.prepare('SELECT provider FROM accounts WHERE id=?').get(accountId);
+  if (!r) throw Object.assign(new Error(`Llogaria ${accountId} nuk ekziston`), { status: 404 });
+  return r.provider ?? 'explee';
+}
+
+/** Per veprimet qe ekzistojne vetem te Explee: refuzon qarte ne vend qe te dergoje nje kerkese te gabuar. */
+export function assertExplee(db, accountId, what) {
+  const p = providerOf(db, accountId);
+  if (p !== 'explee') throw Object.assign(new Error(`${what} funksionon vetem per llogari Explee; llogaria ${accountId} eshte ${LABEL[p]}`), { status: 400 });
+}

@@ -4,6 +4,7 @@
  * so the Explee inbox and HubSpot see it; "contacted" there means "we answered outside Explee".
  */
 import { nowIso } from './db.js';
+import { providerOf } from './providers.js';
 
 /** Our statuses; `explee` = the Explee status it maps to (null = only in the panel). */
 export const STATUSES = {
@@ -61,6 +62,7 @@ export const STATUS_TOOLS = {
 
 /** Best effort: Explee refuses a status before the lead replies (409); we keep ours anyway. */
 async function pushToExplee(ctx, a, next, statusChanged, noteChanged) {
+  if (providerOf(ctx.db, a.account_id) !== 'explee') return 'vetem ne panel (ofrues pa statuse)';
   const client = ctx.client(a.account_id);
   const base = `/autogtm/campaigns/${a.campaign_id}/inbox/${encodeURIComponent(a.person_id)}`;
   const done = [];

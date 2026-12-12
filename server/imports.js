@@ -3,6 +3,7 @@
  * otherwise start sending on its own). The user, or Claude, starts it later.
  */
 import { nowIso, tx } from './db.js';
+import { assertExplee } from './providers.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -49,6 +50,7 @@ export function matchedContacts(db, ours = leadsByEmail(db)) {
  * account, or planned for another account. Throws when nothing is left to send.
  */
 export function createImport(db, args) {
+  assertExplee(db, args.account_id, 'Importi');
   let slice;
   if (args.csv_id) {
     const csv = db.prepare('SELECT * FROM csv_files WHERE id=?').get(args.csv_id);

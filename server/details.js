@@ -1,6 +1,7 @@
 /** One campaign, everything: Explee's live definition and numbers, plus our own lead data. */
 import { leadsByEmail, matchedContacts } from './imports.js';
 import { effectiveStatus, leadKey, statusMap } from './status.js';
+import { assertExplee } from './providers.js';
 
 const J = (v) => (v ? JSON.parse(v) : null);
 const int = { type: 'integer' };
@@ -34,6 +35,7 @@ export const DETAIL_TOOLS = {
     description: 'Gjithcka per nje fushate: perkufizimi dhe brief-i nga Explee, statusi, analitika, performanca per hap, lead-et (te dhenat e Explee + tonat: telefon, website, qyteti...). preview=true shton email-et shembull (disa sekonda).',
     input: { account_id: int, campaign_id: int, preview: { type: 'boolean' } }, required: ['account_id', 'campaign_id'],
     run: async (ctx, { account_id, campaign_id, preview }) => {
+      assertExplee(ctx.db, account_id, 'campaign_details');
       const client = ctx.client(account_id);
       const live = (p) => client.get(p).catch((e) => ({ error: e.message }));
       const base = `/autogtm/campaigns/${campaign_id}`;
