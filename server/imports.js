@@ -5,6 +5,7 @@
 import { nowIso, tx } from './db.js';
 import { assertImportable, providerOf } from './providers.js';
 import { campaignKey, importKey, importOptions, isRefusal, launchBody, COLDRIG_PROJECT } from './coldrig.js';
+import { INSTANTLY_PROJECT, MAX_BATCH, batchKey, batches, campaignBody, campaignKey as instantlyKey, importOptions as instantlyOptions, leadInput as instantlyLead } from './instantly.js';
 import { LEAD_FIELDS } from './csv.js';
 
 /** Waits, overridable in tests. */
@@ -63,7 +64,7 @@ export function createImport(db, args) {
   });
 }
 
-const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : args.project_id);
+const projectOf = (args, provider) => (provider === 'coldrig' ? COLDRIG_PROJECT : provider === 'instantly' ? INSTANTLY_PROJECT : args.project_id);
 
 /**
  * Zgjedh lead-et qe lejohen (pa shkruar asgje): i njejti filtër per cdo ofrues, ndaj nje email nuk shkon kurre
@@ -82,7 +83,7 @@ export function pickLeads(db, args, provider = 'explee') {
     const map = leadsByEmail(db);
     slice = args.emails.map((e) => map.get(String(e).toLowerCase())).filter(Boolean);
   }
-  const project = provider === 'coldrig' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
+  const project = provider === 'coldrig' || provider === 'instantly' || db.prepare('SELECT id FROM projects WHERE account_id=? AND id=?').get(args.account_id, args.project_id);
   if (!project) throw new Error(`Projekti ${args.project_id} nuk eshte i llogarise ${args.account_id} (bej sync)`);
   const taken = db.prepare('SELECT 1 FROM assigned_emails WHERE email=?');
   // Explee dedupes inside one project only; this keeps a lido mailed from one account out of another.
@@ -92,7 +93,7 @@ export function pickLeads(db, args, provider = 'explee') {
   const held = db.prepare('SELECT 1 FROM held WHERE email=?');
   const leads = slice.filter((l) => !taken.get(l.email) && !contacted.get(l.email) && !plannedElsewhere.get(l.email, args.account_id) && !held.get(l.email));
   if (leads.length === 0) throw new Error('Te gjitha keto email-e jane caktuar, kontaktuar ose planifikuar per llogari tjeter');
-  const options = provider === 'coldrig' ? importOptions(args)
+  const options = provider === 'coldrig' ? importOptions(args) : provider === 'instantly' ? instantlyOptions(args)
     : { instructions: args.instructions, followup_instructions: args.followup_instructions, language: args.language };
   return { slice, leads, options };
 }
@@ -173,6 +174,7 @@ const release = (db, id) => db.prepare('DELETE FROM assigned_emails WHERE import
 export async function runImport(db, importId, client) {
   const imp = db.prepare('SELECT * FROM imports WHERE id=?').get(importId);
   if (providerOf(db, imp.account_id) === 'coldrig') return runColdrigImport(db, imp, client);
+  if (providerOf(db, imp.account_id) === 'instantly') return runInstantlyImport(db, imp, client);
   let taskId = imp.task_id;
   let campaignId = imp.campaign_id;
   try {
@@ -223,6 +225,39 @@ async function runColdrigImport(db, imp, client) {
     return setImport(db, imp.id, { status: 'stopped', error: null });
   } catch (error) {
     if (!cid && !transient(error)) {
+      release(db, imp.id);
+      return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    }
+    return setImport(db, imp.id, { status: cid ? 'created_not_stopped' : 'queued', error: `Do provohet perseri: ${error.message}`.slice(0, 2000) });
+  }
+}
+
+/**
+ * Instantly: POST /campaigns krijon nje fushate DRAFT (nuk nis vete), pastaj POST /leads/add ne bateri 1000 me idempotency_key te qendrueshem
+ * per bateri (nje retry nuk i fut lead-et dy here). stop_on_reply eshte gjithmone ne trupin e krijimit. task_id mban campaignId te Instantly.
+ * Nese krijimi ktheu status aktiv (nuk pritet), e pauzojme menjehere. Nje 4xx pasi fushata ekziston e kalon importin ne `failed` dhe i mban
+ * email-et te rezervuara (lead-e mund te jene futur pjeserisht); gjithcka e pasigurt provohet perseri.
+ */
+async function runInstantlyImport(db, imp, client) {
+  let cid = imp.task_id;
+  try {
+    if (!cid) {
+      const out = await withRetry(() => client.post('/campaigns', campaignBody(imp.name, JSON.parse(imp.options ?? '{}'))));
+      cid = out?.id ? String(out.id) : null;
+      if (!cid) { release(db, imp.id); return setImport(db, imp.id, { status: 'empty', result: out ?? null, error: null }); }
+      setImport(db, imp.id, { status: 'created_not_stopped', task_id: cid, campaign_id: instantlyKey(cid), result: { campaign_id: cid, status: out.status ?? null }, error: null });
+      if (out.status === 1) await withRetry(() => client.post(`/campaigns/${encodeURIComponent(cid)}/pause`));
+    }
+    const total = { leads_uploaded: 0, duplicated_leads: 0, in_blocklist: 0, invalid_email_count: 0, skipped_count: 0, batches: 0 };
+    for (const [n, part] of batches(JSON.parse(imp.leads), MAX_BATCH).entries()) {
+      const r = await withRetry(() => client.post('/leads/add', { campaign_id: cid, leads: part.map(instantlyLead), idempotency_key: batchKey(imp, n + 1) }));
+      for (const k of Object.keys(total)) total[k] += Number(r?.[k] ?? 0);
+      total.batches += 1;
+    }
+    return setImport(db, imp.id, { status: 'stopped', result: { campaign_id: cid, ...total }, error: null });
+  } catch (error) {
+    if (cid && !isTransient(error)) return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
+    if (!cid && !isTransient(error)) {
       release(db, imp.id);
       return setImport(db, imp.id, { status: 'failed', error: error.message.slice(0, 2000) });
     }

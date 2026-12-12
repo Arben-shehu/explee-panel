@@ -62,12 +62,12 @@ function counts(values) {
 
 export const TOOLS = {
   list_accounts: {
-    description: 'Llogarite e panelit (Explee, Krabat, distribute.you, ColdRig), pa API key.',
+    description: 'Llogarite e panelit (Explee, Krabat, distribute.you, ColdRig, Instantly), pa API key.',
     input: {},
     run: ({ db }) => db.prepare('SELECT * FROM accounts ORDER BY id').all().map(accountRow),
   },
   add_account: {
-    description: 'Shton nje llogari (provider: explee | krabat | distribute | coldrig, parazgjedhja explee). Verifikon key-n te ofruesi dhe ben sync menjehere.',
+    description: 'Shton nje llogari (provider: explee | krabat | distribute | coldrig | instantly, parazgjedhja explee). Verifikon key-n te ofruesi dhe ben sync menjehere.',
     input: { name: str, api_key: str, provider: { type: 'string', enum: PROVIDERS } }, required: ['name', 'api_key'],
     run: async (ctx, { name, api_key, provider }) => {
       const key = String(api_key).trim();
@@ -126,7 +126,7 @@ export const TOOLS = {
     },
   },
   campaign_action: {
-    description: 'start | stop | archive | unarchive per nje fushate (archive/unarchive vetem Explee). Krabat: start kerkon daily_budget_usd dhe vepron mbi workspace-in; stop = pause. ColdRig: start = resume, stop = pause, pa archive.',
+    description: 'start | stop | archive | unarchive per nje fushate (archive/unarchive vetem Explee). Krabat: start kerkon daily_budget_usd dhe vepron mbi workspace-in; stop = pause. ColdRig: start = resume, stop = pause, pa archive. Instantly: start = activate, stop = pause, pa archive.',
     input: { ...camp, action: { type: 'string', enum: ['start', 'stop', 'archive', 'unarchive'] }, daily_budget_usd: { type: 'number', description: 'Vetem Krabat start: buxheti ditor ne USD' } },
     required: ['account_id', 'campaign_id', 'action'],
     run: async (ctx, { account_id, campaign_id, action, daily_budget_usd }) => {
@@ -169,7 +169,7 @@ export const TOOLS = {
     },
   },
   get_thread: {
-    description: 'E gjithe biseda me nje kontakt (email-et tona + pergjigjet), live nga ofruesi. Per Krabat/distribute/ColdRig person_id = email-i i kontaktit.',
+    description: 'E gjithe biseda me nje kontakt (email-et tona + pergjigjet), live nga ofruesi. Per Krabat/distribute/ColdRig/Instantly person_id = email-i i kontaktit.',
     input: { ...camp, person_id: str }, required: ['account_id', 'campaign_id', 'person_id'],
     run: (ctx, { account_id, campaign_id, person_id }) => {
       if (providerOf(ctx.db, account_id) === 'explee') return ctx.client(account_id).get(`/autogtm/campaigns/${campaign_id}/inbox/${encodeURIComponent(person_id)}`);
@@ -265,6 +265,7 @@ Explee: project_id + instructions/followup_instructions/language (Explee shkruan
 ColdRig: ne dergojme offer (1-2000) dhe sequence = [{subject (vetem hapi 1, pa "Re:"; hapat e tjere e trashegojne), body, delay_days 0-60}], deri 10 hapa; project_id nuk duhet.
 Variablat ne subject/body: {{firstName}} (first_name), {{company}} (company_name), {{last_name}}, {{job_title}}, {{company_domain}}, {{country}} dhe cdo kolone tjeter e CSV-se si {{emri_i_kolones}}; nje variabel duhet te kete vlere te cdo lead-i ose ColdRig e refuzon (400).
 ColdRig dergon me stopOnReply ALWAYS ON (kush pergjigjet nuk merr follow-up; biseden e marrim nga mailbox-i yne) dhe shton vete futerin e cregjistrimit.
+Instantly: sequence = [{subject (hapi 1), body, delay_days 0-60}] si ColdRig (pa offer), krijon fushate DRAFT me stop_on_reply gjithmone ne; opsionale sending_accounts (emailet e mailboxeve te Instantly te lidhura ne fushate; pa to, i lidhni ne UI te Instantly para start), timezone (parazgjedhja Europe/Belgrade, lista e Instantly), send_window, daily_limit. Variablat: {{firstName}}, {{company}} (-> {{companyName}}), {{last_name}}, {{job_title}}, {{company_domain}} dhe kolonat e CSV-se; pa preview_only.
 preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e renderuara (3 lead-et e pare), NUK cakton email dhe NUK regjistron import. Bej preview para cdo nisjeje te vertete.`,
     input: {
       csv_id: int, ...acc, project_id: { ...int, description: 'Vetem Explee' }, name: str, emails: { type: 'array', items: str }, from: int, to: int,
@@ -275,12 +276,15 @@ preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e rend
       send_window: { type: 'object', description: 'Vetem ColdRig, ne timezone: {start_hour 0-23, end_hour 0-23 (e perfshire), days [0=e diel..6]}; parazgjedhja 8-16 H-P', properties: { start_hour: int, end_hour: int, days: { type: 'array', items: int } } },
       signature: { type: 'object', description: 'Vetem ColdRig: nenshkrimi {name, details, website, logoUrl}', properties: { name: str, details: str, website: str, logoUrl: str } },
       list_source: { ...str, description: 'Vetem ColdRig: nga vjen lista (nje fjali)' },
+      sending_accounts: { type: 'array', items: str, description: 'Vetem Instantly: emailet e mailboxeve te Instantly qe dergojne' },
+      daily_limit: { ...int, description: 'Vetem Instantly: kufiri ditor i fushates' },
       preview_only: { type: 'boolean', description: 'Vetem ColdRig: dry run, pa caktuar asgje' },
     },
     required: ['csv_id', 'account_id', 'name'],
     run: (ctx, args) => {
       const provider = assertImportable(ctx.db, args.account_id, 'import_leads');
-      if (provider === 'coldrig') {
+      if (provider === 'coldrig' || provider === 'instantly') {
+        if (args.preview_only && provider === 'instantly') throw Object.assign(new Error('Instantly nuk ka preview_only (krijohet draft i pa nisur; shikoje ne Instantly)'), { status: 400 });
         if (args.preview_only) return previewImport(ctx.db, args, ctx.client(args.account_id));
         const out = createImport(ctx.db, args);
         ctx.startImport(out.import_id, args.account_id);
@@ -312,7 +316,7 @@ preview_only (vetem ColdRig): thirr ColdRig me previewOnly, kthen mostrat e rend
     },
   },
   explee_request: {
-    description: 'Akses i plote ne API-n e ofruesit te llogarise (Explee https://api.explee.com/public/api/docs, Krabat https://app.krabat.ai/api/v1, distribute.you https://api.distribute.you, ColdRig https://api.coldrig.dev), me key-n e saj. path fillon me /, p.sh. /autogtm/billing (Explee), /contract (Krabat), /v1/me (distribute), /account (ColdRig). Emri mbetet explee_request per MCP-te ekzistuese.',
+    description: 'Akses i plote ne API-n e ofruesit te llogarise (Explee https://api.explee.com/public/api/docs, Krabat https://app.krabat.ai/api/v1, distribute.you https://api.distribute.you, ColdRig https://api.coldrig.dev, Instantly https://api.instantly.ai/api/v2), me key-n e saj. path fillon me /, p.sh. /autogtm/billing (Explee), /contract (Krabat), /v1/me (distribute), /account (ColdRig), /campaigns (Instantly). Emri mbetet explee_request per MCP-te ekzistuese.',
     input: { ...acc, method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] }, path: str, query: { type: 'object' }, body: { type: 'object' }, idempotency_key: str },
     required: ['account_id', 'method', 'path'],
     run: (ctx, { account_id, method, path: p, query, body, idempotency_key }) => ctx.client(account_id)
