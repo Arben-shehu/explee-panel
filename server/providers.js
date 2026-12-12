@@ -8,11 +8,12 @@ import * as smartlead from './smartlead.js';
 import * as instantly from './instantly.js';
 import * as saleshandy from './saleshandy.js';
 import * as woodpecker from './woodpecker.js';
+import * as replyio from './replyio.js';
 
-export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig', 'smartlead', 'instantly', 'saleshandy', 'woodpecker'];
-const OTHER = { krabat, distribute, coldrig, smartlead, instantly, saleshandy, woodpecker };
+export const PROVIDERS = ['explee', 'krabat', 'distribute', 'coldrig', 'smartlead', 'instantly', 'saleshandy', 'woodpecker', 'replyio'];
+const OTHER = { krabat, distribute, coldrig, smartlead, instantly, saleshandy, woodpecker, replyio };
 
-export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig', smartlead: 'Smartlead', instantly: 'Instantly', saleshandy: 'Saleshandy', woodpecker: 'Woodpecker' };
+export const LABEL = { explee: 'Explee', krabat: 'Krabat', distribute: 'distribute.you', coldrig: 'ColdRig', smartlead: 'Smartlead', instantly: 'Instantly', saleshandy: 'Saleshandy', woodpecker: 'Woodpecker', replyio: 'Reply.io' };
 
 export function otherProvider(name) {
   return Object.hasOwn(OTHER, name) ? OTHER[name] : null;
